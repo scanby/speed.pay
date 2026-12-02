@@ -11,14 +11,17 @@ from typing import List, Optional
 import qrcode
 
 from app.application.dtos import (
+    AndroidDeviceOut,
     AuthSessionOut,
     CreateCashierIn,
     DailyDepositsOut,
     DepositIngestIn,
     DepositOut,
+    DevicesOverviewOut,
     LoginIn,
     NequiAccountIn,
     NequiAccountOut,
+    PosClientOut,
     QrConfigOut,
     ServerConfigOut,
     SetupAdminIn,
@@ -56,6 +59,7 @@ from app.domain.services import (
     monto_a_letras,
 )
 from app.infrastructure.config import detect_lan_ip, logger, settings
+from app.infrastructure.device_registry import device_registry
 from app.infrastructure.security import (
     create_access_token,
     generate_device_api_token,
@@ -245,6 +249,11 @@ class DepositUseCases:
         )
 
         dto = _to_deposit_out(saved)
+        device_registry.record_deposit_activity(
+            account_alias=account.alias,
+            ip_address=client_ip,
+            summary_text=f"Último pago: ${dto.amount_cop} ({dto.sender_name})",
+        )
         await self._ws.broadcast_deposit(dto.model_dump(mode="json"))
         self._audit.record(
             AuditLog(
@@ -342,7 +351,7 @@ class AdminUseCases:
                 username=payload.username.strip(),
                 full_name=payload.full_name.strip(),
                 password_hash=hash_password(payload.password),
-                role=UserRole.CAJERO,
+                role=payload.role,
                 is_active=True,
             )
         )
@@ -350,12 +359,61 @@ class AdminUseCases:
             AuditLog(
                 id=None,
                 actor_username=actor,
-                action="CREATE_CASHIER",
-                details=f"Cajero creado: {created.username}",
+                action="CREATE_USER",
+                details=f"Usuario creado: {created.username} ({created.role.value})",
                 ip_address=client_ip,
             )
         )
         return _to_user_out(created)
+
+    def reset_user_password(self, user_id: int, new_password: str, actor: str, client_ip: str) -> UserOut:
+        updated = self._users.update_password(user_id, hash_password(new_password))
+        if not updated:
+            raise ResourceNotFoundError("Usuario no encontrado.")
+        self._audit.record(
+            AuditLog(
+                id=None,
+                actor_username=actor,
+                action="RESET_USER_PASSWORD",
+                details=f"Contraseña actualizada para {updated.username}",
+                ip_address=client_ip,
+            )
+        )
+        return _to_user_out(updated)
+
+    def get_devices_overview(self) -> DevicesOverviewOut:
+        summary = device_registry.summarize_overall()
+        devices = summary["devices"]
+        android_out = [
+            AndroidDeviceOut(
+                device_id=d.device_id,
+                device_model=d.device_model,
+                account_alias=d.account_alias,
+                ip_address=d.ip_address,
+                app_version=d.app_version,
+                listener_enabled=d.listener_enabled,
+                listener_connected=d.listener_connected,
+                battery_unrestricted=d.battery_unrestricted,
+                pending_queue_count=d.pending_queue_count,
+                seconds_since_seen=d.seconds_since_seen(),
+                status_code=d.status_code(),
+                status_label=d.status_label(),
+                last_event_text=d.last_event_text,
+            )
+            for d in devices
+        ]
+        pos_clients = [
+            PosClientOut(**item) for item in self._ws.get_connected_clients_snapshot()
+        ]
+        return DevicesOverviewOut(
+            overall_state=str(summary["state"]),
+            overall_text=str(summary["text"]),
+            online_count=int(summary["online_count"]),
+            listening_count=int(summary["listening_count"]),
+            android_devices=android_out,
+            active_pos_clients=len(pos_clients),
+            pos_clients=pos_clients,
+        )
 
     def toggle_user(self, user_id: int, is_active: bool, actor: str, client_ip: str) -> UserOut:
         updated = self._users.set_active(user_id, is_active)

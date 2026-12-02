@@ -1,13 +1,30 @@
 from __future__ import annotations
 
+import io
 import logging
 import os
 import socket
 import sys
+from collections import deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+from typing import Deque, List
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def ensure_stdio_streams() -> None:
+    """
+    En ejecutables PyInstaller compilados con --windowed (sin consola),
+    sys.stdout y sys.stderr son None. Redirigirlos evita fallos en uvicorn/logging.
+    """
+    if sys.stdout is None:
+        sys.stdout = io.StringIO()
+    if sys.stderr is None:
+        sys.stderr = io.StringIO()
+
+
+ensure_stdio_streams()
 
 
 def get_runtime_base_dir() -> Path:
@@ -40,10 +57,31 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False
     IDEMPOTENCY_WINDOW_SECONDS: int = 120
     TTS_VOICE: str = "es-CO-SalomeNeural"
-    TTS_TIMEOUT_SECONDS: float = 4.0
+    TTS_TIMEOUT_SECONDS: float = 6.0
 
 
 settings = Settings()
+
+
+class GuiLogBufferHandler(logging.Handler):
+    """Almacena las últimas líneas de log en memoria para mostrarlas en la interfaz gráfica."""
+
+    def __init__(self, maxlen: int = 300) -> None:
+        super().__init__()
+        self._lines: Deque[str] = deque(maxlen=maxlen)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            self._lines.append(msg)
+        except Exception:
+            pass
+
+    def get_lines(self) -> List[str]:
+        return list(self._lines)
+
+
+gui_log_buffer = GuiLogBufferHandler(maxlen=300)
 
 
 def detect_lan_ip() -> str:
@@ -60,6 +98,25 @@ def detect_lan_ip() -> str:
     finally:
         sock.close()
     return ip
+
+
+def detect_all_lan_ips() -> List[str]:
+    """Retorna todas las direcciones IPv4 locales no-loopback detectadas en los adaptadores."""
+    ips: List[str] = []
+    primary = detect_lan_ip()
+    if primary and not primary.startswith("127."):
+        ips.append(primary)
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith("127.") and ip not in ips:
+                ips.append(ip)
+    except OSError:
+        pass
+    if not ips:
+        ips.append("127.0.0.1")
+    return ips
 
 
 def configure_logging() -> logging.Logger:
@@ -83,11 +140,14 @@ def configure_logging() -> logging.Logger:
         )
         file_handler.setFormatter(formatter)
 
-        console_handler = logging.StreamHandler()
-        console_handler.setFormatter(formatter)
-
+        gui_log_buffer.setFormatter(formatter)
         logger.addHandler(file_handler)
-        logger.addHandler(console_handler)
+        logger.addHandler(gui_log_buffer)
+
+        if sys.stderr is not None and not isinstance(sys.stderr, io.StringIO):
+            console_handler = logging.StreamHandler(sys.stderr)
+            console_handler.setFormatter(formatter)
+            logger.addHandler(console_handler)
 
     return logger
 

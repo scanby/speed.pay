@@ -7,9 +7,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from app.application.dtos import (
     CreateCashierIn,
+    DevicesOverviewOut,
     NequiAccountIn,
     NequiAccountOut,
     QrConfigOut,
+    ResetPasswordIn,
     ServerConfigOut,
     UpdateCheckOut,
     UpdateConfigIn,
@@ -61,6 +63,29 @@ def toggle_user_status(
         return use_cases.toggle_user(user_id, is_active, admin.username, client_ip)
     except ResourceNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@router.patch("/users/{user_id}/password", response_model=UserOut)
+def reset_user_password(
+    user_id: int,
+    payload: ResetPasswordIn,
+    request: Request = None,
+    admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> UserOut:
+    client_ip = request.client.host if request and request.client else "unknown"
+    try:
+        return use_cases.reset_user_password(user_id, payload.new_password, admin.username, client_ip)
+    except ResourceNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+
+
+@router.get("/devices", response_model=DevicesOverviewOut)
+def get_linked_devices(
+    _admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> DevicesOverviewOut:
+    return use_cases.get_devices_overview()
 
 
 @router.get("/accounts", response_model=List[NequiAccountOut])

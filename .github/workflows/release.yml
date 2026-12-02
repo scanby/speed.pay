@@ -52,9 +52,12 @@ jobs:
           $pyiArgs = @(
             "--noconfirm",
             "--onefile",
-            "--console",
+            "--windowed",
             "--name", "NequiPayPOS_Server_Win10_11",
             "--paths", ".",
+            "--hidden-import", "tkinter",
+            "--hidden-import", "PIL.ImageTk",
+            "--hidden-import", "pystray",
             "--hidden-import", "uvicorn.logging",
             "--hidden-import", "uvicorn.loops.auto",
             "--hidden-import", "uvicorn.loops.asyncio",

@@ -42,6 +42,56 @@ class CreateCashierIn(BaseModel):
     username: str = Field(min_length=3, max_length=64, pattern=r"^[a-zA-Z0-9_.-]+$")
     full_name: str = Field(min_length=2, max_length=128)
     password: str = Field(min_length=6, max_length=128)
+    role: UserRole = UserRole.CAJERO
+
+
+class ResetPasswordIn(BaseModel):
+    new_password: str = Field(min_length=6, max_length=128)
+
+
+class DeviceHeartbeatIn(BaseModel):
+    device_id: str = Field(min_length=1, max_length=120)
+    device_model: str = Field(default="Dispositivo Android", max_length=120)
+    account_alias: str = Field(default="Caja Principal", max_length=80)
+    app_version: str = Field(default="1.0.0", max_length=32)
+    listener_enabled: bool = False
+    listener_connected: bool = False
+    battery_unrestricted: bool = False
+    pending_queue_count: int = 0
+    last_event_text: str = ""
+
+
+class AndroidDeviceOut(BaseModel):
+    device_id: str
+    device_model: str
+    account_alias: str
+    ip_address: str
+    app_version: str
+    listener_enabled: bool
+    listener_connected: bool
+    battery_unrestricted: bool
+    pending_queue_count: int
+    seconds_since_seen: int
+    status_code: str
+    status_label: str
+    last_event_text: str
+
+
+class PosClientOut(BaseModel):
+    sid: str
+    ip: str
+    agent: str
+    connected_at: str
+
+
+class DevicesOverviewOut(BaseModel):
+    overall_state: str
+    overall_text: str
+    online_count: int
+    listening_count: int
+    android_devices: List[AndroidDeviceOut]
+    active_pos_clients: int
+    pos_clients: List[PosClientOut]
 
 
 class NequiAccountIn(BaseModel):

@@ -32,6 +32,9 @@ class IUserRepository(ABC):
     @abstractmethod
     def set_active(self, user_id: int, is_active: bool) -> Optional[User]: ...
 
+    @abstractmethod
+    def update_password(self, user_id: int, password_hash: str) -> Optional[User]: ...
+
 
 class IAccountRepository(ABC):
     @abstractmethod

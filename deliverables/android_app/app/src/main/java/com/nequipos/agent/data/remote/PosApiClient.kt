@@ -95,4 +95,43 @@ class PosApiClient {
             )
         }
     }
+
+    fun sendHeartbeat(
+        config: ServerConfig,
+        deviceId: String,
+        deviceModel: String,
+        appVersion: String,
+        listenerEnabled: Boolean,
+        listenerConnected: Boolean,
+        batteryUnrestricted: Boolean,
+        pendingQueueCount: Int,
+        lastEventText: String = ""
+    ): Boolean {
+        if (!config.isConfigured) return false
+
+        val payload = JSONObject().apply {
+            put("device_id", deviceId)
+            put("device_model", deviceModel)
+            put("account_alias", config.accountAlias)
+            put("app_version", appVersion)
+            put("listener_enabled", listenerEnabled)
+            put("listener_connected", listenerConnected)
+            put("battery_unrestricted", batteryUnrestricted)
+            put("pending_queue_count", pendingQueueCount)
+            put("last_event_text", lastEventText)
+        }.toString()
+
+        val request = Request.Builder()
+            .url("${config.baseUrl()}/api/devices/heartbeat")
+            .addHeader("X-Api-Token", config.apiToken)
+            .addHeader("Content-Type", "application/json")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        return try {
+            client.newCall(request).execute().use { response -> response.isSuccessful }
+        } catch (_: Exception) {
+            false
+        }
+    }
 }

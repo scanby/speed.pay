@@ -11,6 +11,7 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,6 +34,7 @@ import com.nequipos.agent.data.remote.DepositSyncManager
 import com.nequipos.agent.data.remote.PosApiClient
 import com.nequipos.agent.data.remote.SyncQueueResult
 import com.nequipos.agent.domain.model.ServerConfig
+import com.nequipos.agent.domain.parser.NequiNotificationParser
 import com.nequipos.agent.service.AgentForegroundService
 import com.nequipos.agent.service.NequiNotificationListenerService
 import com.nequipos.agent.worker.SyncDepositsWorker
@@ -63,8 +65,10 @@ class ConfigActivity : AppCompatActivity() {
     private lateinit var connectionResultText: TextView
     private lateinit var updateStatusText: TextView
     private lateinit var eventsLogText: TextView
+    private lateinit var autoClearNequiCheck: CheckBox
 
     private var pinUnlocked = false
+    private var suppressAutoClearEvent = false
     private var pendingReleaseDownload: AndroidReleaseCheck? = null
 
     private val notifPermLauncher = registerForActivityResult(
@@ -304,6 +308,43 @@ class ConfigActivity : AppCompatActivity() {
             setOnClickListener { requestBatteryExemption() }
         }
 
+        val btnNequiBattery = Button(this).apply {
+            text = "4. Quitar Ahorro de Batería a App Nequi"
+            setOnClickListener { showNequiBatteryGuide() }
+        }
+
+        autoClearNequiCheck = CheckBox(this).apply {
+            text = "Auto-limpiar notificaciones Nequi tras capturar (evita límite de 25)"
+            isChecked = store.isAutoClearNequiEnabled()
+            setPadding(0, 12, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (!suppressAutoClearEvent) {
+                    store.setAutoClearNequiEnabled(isChecked)
+                    val msg = if (isChecked) {
+                        "Auto-limpieza de notificaciones Nequi activada"
+                    } else {
+                        "Auto-limpieza desactivada"
+                    }
+                    Toast.makeText(this@ConfigActivity, msg, Toast.LENGTH_SHORT).show()
+                    refreshSystemStatus()
+                }
+            }
+        }
+
+        val btnClearNequiNow = Button(this).apply {
+            text = "Limpiar notificaciones Nequi acumuladas ahora"
+            setOnClickListener {
+                val cleared = NequiNotificationListenerService.clearAllNequiNotificationsNow(applicationContext)
+                val msg = when {
+                    cleared < 0 -> "El lector de notificaciones aún no está enlazado"
+                    cleared == 0 -> "No hay notificaciones Nequi acumuladas en la barra"
+                    else -> "Se limpiaron $cleared notificaciones de Nequi"
+                }
+                Toast.makeText(this@ConfigActivity, msg, Toast.LENGTH_SHORT).show()
+                refreshSystemStatus()
+            }
+        }
+
         val btnCheckUpdate = Button(this).apply {
             text = "Buscar y Actualizar App (APK)"
             setOnClickListener {
@@ -350,6 +391,9 @@ class ConfigActivity : AppCompatActivity() {
         root.addView(btnNotifPerm)
         root.addView(btnRestrictedHelp)
         root.addView(btnBattery)
+        root.addView(btnNequiBattery)
+        root.addView(autoClearNequiCheck)
+        root.addView(btnClearNequiNow)
         root.addView(updateStatusText)
         root.addView(btnCheckUpdate)
         root.addView(logsTitle)
@@ -367,6 +411,9 @@ class ConfigActivity : AppCompatActivity() {
         tokenInput.setText(cfg.apiToken)
         aliasInput.setText(cfg.accountAlias)
         repoInput.setText(cfg.githubRepo)
+        suppressAutoClearEvent = true
+        autoClearNequiCheck.isChecked = store.isAutoClearNequiEnabled()
+        suppressAutoClearEvent = false
         if (isNotificationListenerEnabled()) {
             NequiNotificationListenerService.requestRebindIfNeeded(this)
         }
@@ -389,6 +436,10 @@ class ConfigActivity : AppCompatActivity() {
             githubRepo = repoInput.text.toString()
         )
         store.saveServerConfig(cfg)
+        store.setAutoClearNequiEnabled(autoClearNequiCheck.isChecked)
+        activityScope.launch {
+            AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
+        }
         Toast.makeText(this, "Configuración guardada", Toast.LENGTH_SHORT).show()
     }
 
@@ -399,6 +450,9 @@ class ConfigActivity : AppCompatActivity() {
             val health = PosApiClient().checkHealth(cfg)
             if (health.ok && health.serverGithubRepo.isNotBlank()) {
                 store.updateGithubRepoIfValid(health.serverGithubRepo)
+            }
+            if (health.ok) {
+                AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
             }
             withContext(Dispatchers.Main) {
                 connectionResultText.text = if (health.ok) "OK · ${health.message}" else "Error · ${health.message}"
@@ -563,7 +617,17 @@ class ConfigActivity : AppCompatActivity() {
             else -> "PENDIENTE (habilitar abajo)"
         }
         val batLabel = if (batteryIgnored) "EXENTO (24/7 óptimo)" else "RESTRINGIDO (se sugiere liberar)"
-        systemStatusText.text = "Lectura Nequi: $notifLabel\nBatería segundo plano: $batLabel"
+        val activeNequiCount = NequiNotificationListenerService.getActiveNequiNotificationCount()
+        val stackLabel = if (activeNequiCount != null) {
+            "$activeNequiCount / 25 en barra"
+        } else {
+            "Sin enlace activo"
+        }
+        val autoClearLabel = if (store.isAutoClearNequiEnabled()) "ACTIVA" else "INACTIVA"
+        systemStatusText.text =
+            "Lectura Nequi: $notifLabel\n" +
+            "Batería agente: $batLabel\n" +
+            "Notifs Nequi: $stackLabel · Auto-limpieza: $autoClearLabel"
         eventsLogText.text = store.getDiagnosticEvents()
     }
 
@@ -626,5 +690,33 @@ class ConfigActivity : AppCompatActivity() {
         } catch (_: Exception) {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
+    }
+
+    private fun showNequiBatteryGuide() {
+        val body =
+            "En Android 11, el modo ahorro/Doze duerme la app Nequi cuando el celular queda en batería con pantalla apagada.\n\n" +
+                "1. Pulsa 'Abrir Info de Nequi' abajo.\n" +
+                "2. Toca 'Batería' (o 'Uso de batería') y elige 'Sin restricciones'.\n" +
+                "3. Si tu teléfono tiene 'Inicio automático' o 'Datos en segundo plano', déjalos activados para Nequi."
+        AlertDialog.Builder(this)
+            .setTitle("Mantener Nequi Despierto con Batería")
+            .setMessage(body)
+            .setPositiveButton("Abrir Info de Nequi") { _, _ ->
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:${NequiNotificationParser.NEQUI_PACKAGE_NAME}")
+                    )
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    Toast.makeText(
+                        this,
+                        "No se encontró Nequi (${NequiNotificationParser.NEQUI_PACKAGE_NAME}) instalado",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            .setNegativeButton("Cerrar", null)
+            .show()
     }
 }

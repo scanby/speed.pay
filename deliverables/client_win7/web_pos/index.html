@@ -183,12 +183,23 @@
         </div>
 
         <div class="panel">
-          <h2>Cajeros (Rol Invitado)</h2>
+          <h2>Estado App Android (Enlace y Escucha)</h2>
+          <div id="android-devices-summary" class="muted" style="margin:6px 0 8px 0;">Consultando estado...</div>
+          <ul id="android-devices-list" class="simple-list"></ul>
+          <div class="btn-row" style="margin-bottom:18px;">
+            <button id="btn-refresh-devices" class="btn btn-outline" type="button">Actualizar Estado Dispositivos</button>
+          </div>
+
+          <h2>Gestión de Usuarios (Cajeros y Admins)</h2>
           <form id="form-new-cashier" class="inline-form">
             <input id="cashier-user" type="text" placeholder="Usuario" required />
             <input id="cashier-name" type="text" placeholder="Nombre completo" required />
             <input id="cashier-pass" type="password" placeholder="Contraseña (mín. 6)" required />
-            <button class="btn btn-primary" type="submit">Crear Cajero</button>
+            <select id="cashier-role" style="padding:8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
+              <option value="CAJERO">Cajero</option>
+              <option value="ADMIN">Admin</option>
+            </select>
+            <button class="btn btn-primary" type="submit">Crear Usuario</button>
           </form>
           <div id="cashier-feedback" class="muted" style="margin:6px 0;"></div>
           <ul id="users-list" class="simple-list"></ul>

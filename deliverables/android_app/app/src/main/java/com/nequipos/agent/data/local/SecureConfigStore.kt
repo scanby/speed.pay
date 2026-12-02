@@ -67,6 +67,16 @@ class SecureConfigStore(context: Context) {
         return prefs.getString(KEY_LAST_SYNC_STATUS, "Sin sincronizaciones registradas aún") ?: ""
     }
 
+    fun getOrCreateDeviceId(): String {
+        val existing = prefs.getString(KEY_DEVICE_ID, null)
+        if (!existing.isNullOrBlank()) {
+            return existing
+        }
+        val generated = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
+
     @Synchronized
     fun appendDiagnosticEvent(message: String) {
         val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
@@ -93,6 +103,12 @@ class SecureConfigStore(context: Context) {
         return stored == sha256(pin)
     }
 
+    fun isAutoClearNequiEnabled(): Boolean = prefs.getBoolean(KEY_AUTO_CLEAR_NEQUI, true)
+
+    fun setAutoClearNequiEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_CLEAR_NEQUI, enabled).apply()
+    }
+
     private fun sha256(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
@@ -107,6 +123,8 @@ class SecureConfigStore(context: Context) {
         private const val KEY_PIN_HASH = "local_pin_hash"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
         private const val KEY_DIAGNOSTIC_LOG = "diagnostic_log"
+        private const val KEY_DEVICE_ID = "android_device_uuid"
+        private const val KEY_AUTO_CLEAR_NEQUI = "auto_clear_nequi_notifications"
 
         fun normalizeRepo(raw: String): String {
             return raw.trim()

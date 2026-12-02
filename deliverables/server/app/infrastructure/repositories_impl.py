@@ -89,6 +89,15 @@ class SqlAlchemyUserRepository(IUserRepository):
         self._db.refresh(row)
         return self._to_entity(row)
 
+    def update_password(self, user_id: int, password_hash: str) -> Optional[User]:
+        row = self._db.query(UserModel).filter(UserModel.id == user_id).first()
+        if not row:
+            return None
+        row.password_hash = password_hash
+        self._db.commit()
+        self._db.refresh(row)
+        return self._to_entity(row)
+
 
 class SqlAlchemyAccountRepository(IAccountRepository):
     def __init__(self, db: Session) -> None:

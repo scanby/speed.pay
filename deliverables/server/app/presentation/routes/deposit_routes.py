@@ -1,14 +1,21 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 
-from app.application.dtos import DailyDepositsOut, DepositIngestIn, DepositOut
+from app.application.dtos import (
+    DailyDepositsOut,
+    DepositIngestIn,
+    DepositOut,
+    DeviceHeartbeatIn,
+)
 from app.application.use_cases import DepositUseCases
 from app.domain.entities import User
 from app.domain.exceptions import DuplicateTransactionError, ForbiddenError
+from app.infrastructure.device_registry import device_registry
+from app.infrastructure.updater_service import get_installed_version
 from app.presentation.dependencies import (
     get_current_user,
     get_deposit_use_cases,
@@ -17,6 +24,7 @@ from app.presentation.dependencies import (
 )
 
 router = APIRouter(prefix="/api/deposits", tags=["Depósitos Nequi"])
+devices_router = APIRouter(prefix="/api/devices", tags=["Dispositivos Android"])
 
 
 @router.post(
@@ -73,3 +81,29 @@ def export_deposits_csv(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+@devices_router.post(
+    "/heartbeat",
+    dependencies=[Depends(require_device_token)],
+)
+def device_heartbeat(payload: DeviceHeartbeatIn, request: Request) -> dict:
+    client_ip = request.client.host if request.client else "unknown"
+    entry = device_registry.record_heartbeat(
+        device_id=payload.device_id,
+        device_model=payload.device_model,
+        account_alias=payload.account_alias,
+        ip_address=client_ip,
+        app_version=payload.app_version,
+        listener_enabled=payload.listener_enabled,
+        listener_connected=payload.listener_connected,
+        battery_unrestricted=payload.battery_unrestricted,
+        pending_queue_count=payload.pending_queue_count,
+        last_event_text=payload.last_event_text,
+    )
+    return {
+        "status": "ok",
+        "device_status": entry.status_code(),
+        "server_version": get_installed_version(),
+        "server_time_utc": datetime.utcnow().isoformat() + "Z",
+    }

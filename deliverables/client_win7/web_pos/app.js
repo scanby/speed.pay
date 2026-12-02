@@ -304,14 +304,86 @@
         el("qr-image").src = qr.qr_image_base64;
       }
     });
+    apiRequest("GET", "/api/admin/devices", null, function (dStatus, devData) {
+      if (dStatus === 200 && devData) {
+        if (el("android-devices-summary")) {
+          el("android-devices-summary").textContent =
+            devData.overall_text + " · Terminales POS conectadas: " + devData.active_pos_clients;
+          el("android-devices-summary").style.color =
+            devData.overall_state === "listening"
+              ? "#15803d"
+              : devData.overall_state === "warning"
+                ? "#b45309"
+                : "#b91c1c";
+        }
+        var dList = el("android-devices-list");
+        if (dList) {
+          dList.innerHTML = "";
+          if (!devData.android_devices || devData.android_devices.length === 0) {
+            var emptyLi = document.createElement("li");
+            emptyLi.textContent = "Sin teléfonos Android enlazados todavía.";
+            dList.appendChild(emptyLi);
+          } else {
+            for (var k = 0; k < devData.android_devices.length; k++) {
+              var dev = devData.android_devices[k];
+              var devLi = document.createElement("li");
+              devLi.textContent =
+                dev.account_alias +
+                " · " +
+                dev.device_model +
+                " (" +
+                dev.ip_address +
+                ") · " +
+                dev.status_label +
+                " · hace " +
+                dev.seconds_since_seen +
+                "s";
+              dList.appendChild(devLi);
+            }
+          }
+        }
+      }
+    });
     apiRequest("GET", "/api/admin/users", null, function (status, users) {
       if (status === 200 && users) {
         var list = el("users-list");
         list.innerHTML = "";
         for (var i = 0; i < users.length; i++) {
-          var li = document.createElement("li");
-          li.textContent = users[i].username + " (" + users[i].role + ") - " + users[i].full_name;
-          list.appendChild(li);
+          (function (u) {
+            var li = document.createElement("li");
+            li.style.display = "flex";
+            li.style.justifyContent = "space-between";
+            li.style.alignItems = "center";
+            var span = document.createElement("span");
+            span.textContent =
+              u.username +
+              " (" +
+              u.role +
+              ") - " +
+              u.full_name +
+              " [" +
+              (u.is_active ? "Activo" : "Inactivo") +
+              "]";
+            var btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn btn-outline";
+            btn.style.padding = "3px 8px";
+            btn.style.fontSize = "11px";
+            btn.textContent = u.is_active ? "Desactivar" : "Activar";
+            btn.addEventListener("click", function () {
+              apiRequest(
+                "PATCH",
+                "/api/admin/users/" + u.id + "/status?is_active=" + (!u.is_active),
+                null,
+                function (s) {
+                  if (s === 200) loadAdminPanel();
+                }
+              );
+            });
+            li.appendChild(span);
+            li.appendChild(btn);
+            list.appendChild(li);
+          })(users[i]);
         }
       }
     });
@@ -613,21 +685,28 @@
     window.location.href = "/api/deposits/export?start_date=" + s + "&end_date=" + e;
   });
 
+  if (el("btn-refresh-devices")) {
+    el("btn-refresh-devices").addEventListener("click", function () {
+      loadAdminPanel();
+    });
+  }
+
   el("form-new-cashier").addEventListener("submit", function (e) {
     e.preventDefault();
     var fb = el("cashier-feedback");
-    if (fb) fb.textContent = "Creando cajero...";
+    if (fb) fb.textContent = "Creando usuario...";
     apiRequest("POST", "/api/admin/users", {
       username: el("cashier-user").value.trim(),
       full_name: el("cashier-name").value.trim(),
-      password: el("cashier-pass").value
+      password: el("cashier-pass").value,
+      role: el("cashier-role") ? el("cashier-role").value : "CAJERO"
     }, function (status, data) {
       if (status === 201) {
         el("form-new-cashier").reset();
-        if (fb) fb.textContent = "Cajero creado correctamente.";
+        if (fb) fb.textContent = "Usuario creado correctamente.";
         loadAdminPanel();
       } else {
-        if (fb) fb.textContent = formatApiError(data, "No se pudo crear el cajero (mínimo 6 caracteres en contraseña y usuario sin espacios).");
+        if (fb) fb.textContent = formatApiError(data, "No se pudo crear el usuario (mínimo 6 caracteres en contraseña y usuario sin espacios).");
       }
     });
   });

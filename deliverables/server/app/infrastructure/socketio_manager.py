@@ -13,8 +13,8 @@ class SocketIOManager:
         self.sio = socketio.AsyncServer(
             async_mode="asgi",
             cors_allowed_origins="*",
-            ping_interval=5,
-            ping_timeout=10,
+            ping_interval=25,
+            ping_timeout=20,
         )
         self._connected_clients: Dict[str, Dict[str, Any]] = {}
         self._register_handlers()
@@ -56,6 +56,17 @@ class SocketIOManager:
 
     def get_active_client_count(self) -> int:
         return len(self._connected_clients)
+
+    def get_connected_clients_snapshot(self) -> list[Dict[str, Any]]:
+        return [
+            {
+                "sid": sid,
+                "ip": info.get("ip", "unknown"),
+                "agent": info.get("agent", "web_browser"),
+                "connected_at": info.get("connected_at", ""),
+            }
+            for sid, info in self._connected_clients.items()
+        ]
 
 
 socket_manager = SocketIOManager()
