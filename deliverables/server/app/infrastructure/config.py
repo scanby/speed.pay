@@ -56,6 +56,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 720
     COOKIE_SECURE: bool = False
     IDEMPOTENCY_WINDOW_SECONDS: int = 120
+    CROSS_CHANNEL_DEDUP_WINDOW_SECONDS: int = 180
     TTS_VOICE: str = "es-CO-SalomeNeural"
     TTS_TIMEOUT_SECONDS: float = 6.0
 

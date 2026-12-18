@@ -168,6 +168,7 @@ class SqlAlchemyTransactionRepository(ITransactionRepository):
             audio_filename=row.audio_filename,
             captured_at=row.captured_at,
             received_at=row.received_at,
+            confirmed_channels=row.confirmed_channels or row.source,
         )
 
     def exists_by_hash(self, idempotency_hash: str) -> bool:
@@ -178,7 +179,53 @@ class SqlAlchemyTransactionRepository(ITransactionRepository):
             is not None
         )
 
+    def get_by_hash(self, idempotency_hash: str) -> Optional[DepositTransaction]:
+        row = (
+            self._db.query(DepositTransactionModel)
+            .filter(DepositTransactionModel.idempotency_hash == idempotency_hash)
+            .first()
+        )
+        return self._to_entity(row) if row else None
+
+    def list_candidates_for_dedup(
+        self,
+        account_id: int,
+        amount_cop: Decimal,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> List[DepositTransaction]:
+        rows = (
+            self._db.query(DepositTransactionModel)
+            .filter(
+                DepositTransactionModel.account_id == account_id,
+                DepositTransactionModel.amount_cop == amount_cop,
+                DepositTransactionModel.captured_at >= start_utc,
+                DepositTransactionModel.captured_at <= end_utc,
+            )
+            .order_by(DepositTransactionModel.captured_at.desc())
+            .limit(20)
+            .all()
+        )
+        return [self._to_entity(r) for r in rows]
+
+    def append_confirmed_channel(self, tx_id: int, channel: str) -> Optional[DepositTransaction]:
+        row = (
+            self._db.query(DepositTransactionModel)
+            .filter(DepositTransactionModel.id == tx_id)
+            .first()
+        )
+        if not row:
+            return None
+        existing = [c.strip() for c in (row.confirmed_channels or row.source).split(",") if c.strip()]
+        if channel not in existing:
+            existing.append(channel)
+            row.confirmed_channels = ",".join(existing)
+            self._db.commit()
+            self._db.refresh(row)
+        return self._to_entity(row)
+
     def create(self, tx: DepositTransaction) -> DepositTransaction:
+        channels = tx.confirmed_channels.strip() if tx.confirmed_channels else tx.source.value
         row = DepositTransactionModel(
             idempotency_hash=tx.idempotency_hash,
             account_id=tx.account_id,
@@ -188,6 +235,7 @@ class SqlAlchemyTransactionRepository(ITransactionRepository):
             amount_words=tx.amount_words,
             raw_notification=tx.raw_notification,
             source=tx.source.value,
+            confirmed_channels=channels,
             audio_filename=tx.audio_filename,
             captured_at=tx.captured_at,
             received_at=tx.received_at,
@@ -311,6 +359,15 @@ class SqlAlchemyConfigRepository(IConfigRepository):
                 tts_voice=settings.TTS_VOICE,
                 github_repo="tu-usuario/nequipos",
                 auto_update_enabled=True,
+                email_enabled=False,
+                email_imap_host="imap.gmail.com",
+                email_imap_port=993,
+                email_username="",
+                email_password="",
+                email_account_alias="Caja Principal",
+                email_poll_seconds=25,
+                email_folder="INBOX",
+                email_last_uid=0,
                 updated_at=datetime.utcnow(),
             )
             self._db.add(row)
@@ -323,6 +380,15 @@ class SqlAlchemyConfigRepository(IConfigRepository):
             tts_voice=row.tts_voice,
             github_repo=row.github_repo,
             auto_update_enabled=row.auto_update_enabled,
+            email_enabled=bool(row.email_enabled),
+            email_imap_host=row.email_imap_host or "imap.gmail.com",
+            email_imap_port=int(row.email_imap_port or 993),
+            email_username=row.email_username or "",
+            email_password=row.email_password or "",
+            email_account_alias=row.email_account_alias or "Caja Principal",
+            email_poll_seconds=int(row.email_poll_seconds or 25),
+            email_folder=row.email_folder or "INBOX",
+            email_last_uid=int(row.email_last_uid or 0),
             updated_at=row.updated_at,
         )
 
@@ -337,6 +403,15 @@ class SqlAlchemyConfigRepository(IConfigRepository):
         row.tts_voice = new_settings.tts_voice
         row.github_repo = new_settings.github_repo
         row.auto_update_enabled = new_settings.auto_update_enabled
+        row.email_enabled = bool(new_settings.email_enabled)
+        row.email_imap_host = (new_settings.email_imap_host or "imap.gmail.com").strip()
+        row.email_imap_port = int(new_settings.email_imap_port or 993)
+        row.email_username = (new_settings.email_username or "").strip()
+        row.email_password = new_settings.email_password or ""
+        row.email_account_alias = (new_settings.email_account_alias or "Caja Principal").strip() or "Caja Principal"
+        row.email_poll_seconds = max(15, int(new_settings.email_poll_seconds or 25))
+        row.email_folder = (new_settings.email_folder or "INBOX").strip() or "INBOX"
+        row.email_last_uid = max(0, int(new_settings.email_last_uid or 0))
         row.updated_at = datetime.utcnow()
         self._db.commit()
         self._db.refresh(row)
@@ -347,5 +422,14 @@ class SqlAlchemyConfigRepository(IConfigRepository):
             tts_voice=row.tts_voice,
             github_repo=row.github_repo,
             auto_update_enabled=row.auto_update_enabled,
+            email_enabled=bool(row.email_enabled),
+            email_imap_host=row.email_imap_host or "imap.gmail.com",
+            email_imap_port=int(row.email_imap_port or 993),
+            email_username=row.email_username or "",
+            email_password=row.email_password or "",
+            email_account_alias=row.email_account_alias or "Caja Principal",
+            email_poll_seconds=int(row.email_poll_seconds or 25),
+            email_folder=row.email_folder or "INBOX",
+            email_last_uid=int(row.email_last_uid or 0),
             updated_at=row.updated_at,
         )

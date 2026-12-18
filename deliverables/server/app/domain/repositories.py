@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from datetime import date, datetime
+from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from app.domain.entities import (
@@ -56,6 +57,21 @@ class IAccountRepository(ABC):
 class ITransactionRepository(ABC):
     @abstractmethod
     def exists_by_hash(self, idempotency_hash: str) -> bool: ...
+
+    @abstractmethod
+    def get_by_hash(self, idempotency_hash: str) -> Optional[DepositTransaction]: ...
+
+    @abstractmethod
+    def list_candidates_for_dedup(
+        self,
+        account_id: int,
+        amount_cop: Decimal,
+        start_utc: datetime,
+        end_utc: datetime,
+    ) -> List[DepositTransaction]: ...
+
+    @abstractmethod
+    def append_confirmed_channel(self, tx_id: int, channel: str) -> Optional[DepositTransaction]: ...
 
     @abstractmethod
     def create(self, tx: DepositTransaction) -> DepositTransaction: ...

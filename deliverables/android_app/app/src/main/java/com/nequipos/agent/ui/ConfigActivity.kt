@@ -66,10 +66,35 @@ class ConfigActivity : AppCompatActivity() {
     private lateinit var updateStatusText: TextView
     private lateinit var eventsLogText: TextView
     private lateinit var autoClearNequiCheck: CheckBox
+    private lateinit var smsCaptureCheck: CheckBox
 
     private var pinUnlocked = false
     private var suppressAutoClearEvent = false
+    private var suppressSmsToggleEvent = false
     private var pendingReleaseDownload: AndroidReleaseCheck? = null
+
+    private val smsPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            store.setSmsCaptureEnabled(true)
+            Toast.makeText(this, "Respaldo por SMS activado", Toast.LENGTH_SHORT).show()
+        } else {
+            store.setSmsCaptureEnabled(false)
+            suppressSmsToggleEvent = true
+            smsCaptureCheck.isChecked = false
+            suppressSmsToggleEvent = false
+            Toast.makeText(
+                this,
+                "Permiso de SMS denegado. La captura por notificaciones sigue activa.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+        refreshSystemStatus()
+        activityScope.launch {
+            AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
+        }
+    }
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -345,6 +370,34 @@ class ConfigActivity : AppCompatActivity() {
             }
         }
 
+        smsCaptureCheck = CheckBox(this).apply {
+            text = "Respaldo por SMS (Nequi Negocios / QR — deduplicado)"
+            isChecked = store.isSmsCaptureEnabled() && hasSmsPermission()
+            setPadding(0, 12, 0, 8)
+            setOnCheckedChangeListener { _, isChecked ->
+                if (suppressSmsToggleEvent) return@setOnCheckedChangeListener
+                if (isChecked) {
+                    if (hasSmsPermission()) {
+                        store.setSmsCaptureEnabled(true)
+                        Toast.makeText(this@ConfigActivity, "Respaldo por SMS activado", Toast.LENGTH_SHORT).show()
+                        refreshSystemStatus()
+                        activityScope.launch {
+                            AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
+                        }
+                    } else {
+                        smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+                    }
+                } else {
+                    store.setSmsCaptureEnabled(false)
+                    Toast.makeText(this@ConfigActivity, "Respaldo por SMS desactivado", Toast.LENGTH_SHORT).show()
+                    refreshSystemStatus()
+                    activityScope.launch {
+                        AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
+                    }
+                }
+            }
+        }
+
         val btnCheckUpdate = Button(this).apply {
             text = "Buscar y Actualizar App (APK)"
             setOnClickListener {
@@ -394,6 +447,7 @@ class ConfigActivity : AppCompatActivity() {
         root.addView(btnNequiBattery)
         root.addView(autoClearNequiCheck)
         root.addView(btnClearNequiNow)
+        root.addView(smsCaptureCheck)
         root.addView(updateStatusText)
         root.addView(btnCheckUpdate)
         root.addView(logsTitle)
@@ -414,6 +468,9 @@ class ConfigActivity : AppCompatActivity() {
         suppressAutoClearEvent = true
         autoClearNequiCheck.isChecked = store.isAutoClearNequiEnabled()
         suppressAutoClearEvent = false
+        suppressSmsToggleEvent = true
+        smsCaptureCheck.isChecked = store.isSmsCaptureEnabled() && hasSmsPermission()
+        suppressSmsToggleEvent = false
         if (isNotificationListenerEnabled()) {
             NequiNotificationListenerService.requestRebindIfNeeded(this)
         }
@@ -624,10 +681,16 @@ class ConfigActivity : AppCompatActivity() {
             "Sin enlace activo"
         }
         val autoClearLabel = if (store.isAutoClearNequiEnabled()) "ACTIVA" else "INACTIVA"
+        val smsLabel = when {
+            store.isSmsCaptureEnabled() && hasSmsPermission() -> "ACTIVO"
+            store.isSmsCaptureEnabled() -> "FALTA PERMISO SMS"
+            else -> "INACTIVO (opcional)"
+        }
         systemStatusText.text =
             "Lectura Nequi: $notifLabel\n" +
             "Batería agente: $batLabel\n" +
-            "Notifs Nequi: $stackLabel · Auto-limpieza: $autoClearLabel"
+            "Notifs Nequi: $stackLabel · Auto-limpieza: $autoClearLabel\n" +
+            "Respaldo SMS (Nequi Negocios): $smsLabel"
         eventsLogText.text = store.getDiagnosticEvents()
     }
 
@@ -674,6 +737,13 @@ class ConfigActivity : AppCompatActivity() {
     private fun isIgnoringBatteryOptimizations(): Boolean {
         val pm = getSystemService(PowerManager::class.java) ?: return false
         return pm.isIgnoringBatteryOptimizations(packageName)
+    }
+
+    private fun hasSmsPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECEIVE_SMS
+        ) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun requestBatteryExemption() {

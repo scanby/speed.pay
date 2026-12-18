@@ -93,6 +93,7 @@ class DepositTransactionModel(Base):
     amount_words = Column(String(255), nullable=False)
     raw_notification = Column(Text, nullable=False)
     source = Column(String(32), nullable=False, default="ANDROID_NOTIFICATION")
+    confirmed_channels = Column(String(120), nullable=False, default="")
     audio_filename = Column(String(128), nullable=True)
     captured_at = Column(DateTime, nullable=False, index=True)
     received_at = Column(DateTime, nullable=False, default=datetime.utcnow)
@@ -125,6 +126,15 @@ class SystemConfigModel(Base):
     tts_voice = Column(String(64), nullable=False, default="es-CO-SalomeNeural")
     github_repo = Column(String(160), nullable=False, default="tu-usuario/nequipos")
     auto_update_enabled = Column(Boolean, nullable=False, default=True)
+    email_enabled = Column(Boolean, nullable=False, default=False)
+    email_imap_host = Column(String(160), nullable=False, default="imap.gmail.com")
+    email_imap_port = Column(Integer, nullable=False, default=993)
+    email_username = Column(String(160), nullable=False, default="")
+    email_password = Column(String(255), nullable=False, default="")
+    email_account_alias = Column(String(80), nullable=False, default="Caja Principal")
+    email_poll_seconds = Column(Integer, nullable=False, default=25)
+    email_folder = Column(String(80), nullable=False, default="INBOX")
+    email_last_uid = Column(Integer, nullable=False, default=0)
     updated_at = Column(DateTime, nullable=False, default=datetime.utcnow)
 
 
@@ -140,6 +150,30 @@ def init_database() -> None:
         if "auto_update_enabled" not in cols:
             conn.exec_driver_sql(
                 "ALTER TABLE system_config ADD COLUMN auto_update_enabled BOOLEAN NOT NULL DEFAULT 1;"
+            )
+        email_migrations = {
+            "email_enabled": "BOOLEAN NOT NULL DEFAULT 0",
+            "email_imap_host": "VARCHAR(160) NOT NULL DEFAULT 'imap.gmail.com'",
+            "email_imap_port": "INTEGER NOT NULL DEFAULT 993",
+            "email_username": "VARCHAR(160) NOT NULL DEFAULT ''",
+            "email_password": "VARCHAR(255) NOT NULL DEFAULT ''",
+            "email_account_alias": "VARCHAR(80) NOT NULL DEFAULT 'Caja Principal'",
+            "email_poll_seconds": "INTEGER NOT NULL DEFAULT 25",
+            "email_folder": "VARCHAR(80) NOT NULL DEFAULT 'INBOX'",
+            "email_last_uid": "INTEGER NOT NULL DEFAULT 0",
+        }
+        for col_name, col_def in email_migrations.items():
+            if col_name not in cols:
+                conn.exec_driver_sql(
+                    f"ALTER TABLE system_config ADD COLUMN {col_name} {col_def};"
+                )
+        tx_cols = [row[1] for row in conn.exec_driver_sql("PRAGMA table_info(deposit_transactions);").fetchall()]
+        if "confirmed_channels" not in tx_cols:
+            conn.exec_driver_sql(
+                "ALTER TABLE deposit_transactions ADD COLUMN confirmed_channels VARCHAR(120) NOT NULL DEFAULT '';"
+            )
+            conn.exec_driver_sql(
+                "UPDATE deposit_transactions SET confirmed_channels = source WHERE confirmed_channels = '';"
             )
     logger.info("Base de datos SQLite inicializada en modo WAL.")
 

@@ -8,6 +8,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from app.application.dtos import (
     CreateCashierIn,
     DevicesOverviewOut,
+    EmailConfigOut,
+    EmailTestResultOut,
     NequiAccountIn,
     NequiAccountOut,
     QrConfigOut,
@@ -15,6 +17,7 @@ from app.application.dtos import (
     ServerConfigOut,
     UpdateCheckOut,
     UpdateConfigIn,
+    UpdateEmailConfigIn,
     UpdateInstallOut,
     UserOut,
     VoiceOptionOut,
@@ -184,3 +187,31 @@ async def install_unattended_update(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     except Exception as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+
+@router.get("/email-config", response_model=EmailConfigOut)
+def get_email_config(
+    _admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> EmailConfigOut:
+    return use_cases.get_email_config()
+
+
+@router.put("/email-config", response_model=EmailConfigOut)
+def update_email_config(
+    payload: UpdateEmailConfigIn,
+    request: Request,
+    admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> EmailConfigOut:
+    client_ip = request.client.host if request.client else "unknown"
+    return use_cases.update_email_config(payload, admin.username, client_ip)
+
+
+@router.post("/email-config/test", response_model=EmailTestResultOut)
+async def test_email_config(
+    payload: UpdateEmailConfigIn,
+    _admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> EmailTestResultOut:
+    return await use_cases.test_email_config(payload)

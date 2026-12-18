@@ -19,6 +19,8 @@ class LinkedAndroidDevice:
     pending_queue_count: int
     last_seen_utc: datetime
     last_event_text: str = ""
+    sms_capture_enabled: bool = False
+    sms_permission_granted: bool = False
 
     def seconds_since_seen(self, now_utc: Optional[datetime] = None) -> int:
         ref = now_utc or datetime.utcnow()
@@ -40,10 +42,11 @@ class LinkedAndroidDevice:
 
     def status_label(self, timeout_seconds: int = 90, now_utc: Optional[datetime] = None) -> str:
         code = self.status_code(timeout_seconds, now_utc)
+        sms_active = self.sms_capture_enabled and self.sms_permission_granted
         if code == "listening":
-            return "Enlazada y escuchando Nequi"
+            return "Enlazada · Escuchando Push + SMS" if sms_active else "Enlazada y escuchando Nequi"
         if code == "linked_not_listening":
-            return "Enlazada (permiso/escucha Nequi inactiva)"
+            return "Enlazada · Solo respaldo SMS activo" if sms_active else "Enlazada (permiso/escucha Nequi inactiva)"
         return "Sin señal reciente"
 
 
@@ -67,6 +70,8 @@ class DevicePresenceRegistry:
         battery_unrestricted: bool,
         pending_queue_count: int,
         last_event_text: str = "",
+        sms_capture_enabled: bool = False,
+        sms_permission_granted: bool = False,
     ) -> LinkedAndroidDevice:
         key = (device_id or f"{account_alias}_{ip_address}").strip() or "android_default"
         now = datetime.utcnow()
@@ -85,6 +90,8 @@ class DevicePresenceRegistry:
                 pending_queue_count=max(0, int(pending_queue_count)),
                 last_seen_utc=now,
                 last_event_text=event_note,
+                sms_capture_enabled=bool(sms_capture_enabled),
+                sms_permission_granted=bool(sms_permission_granted),
             )
             self._devices[key] = entry
             return entry

@@ -109,6 +109,12 @@ class SecureConfigStore(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_CLEAR_NEQUI, enabled).apply()
     }
 
+    fun isSmsCaptureEnabled(): Boolean = prefs.getBoolean(KEY_SMS_CAPTURE_ENABLED, false)
+
+    fun setSmsCaptureEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SMS_CAPTURE_ENABLED, enabled).apply()
+    }
+
     private fun sha256(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
@@ -125,6 +131,7 @@ class SecureConfigStore(context: Context) {
         private const val KEY_DIAGNOSTIC_LOG = "diagnostic_log"
         private const val KEY_DEVICE_ID = "android_device_uuid"
         private const val KEY_AUTO_CLEAR_NEQUI = "auto_clear_nequi_notifications"
+        private const val KEY_SMS_CAPTURE_ENABLED = "sms_capture_enabled"
 
         fun normalizeRepo(raw: String): String {
             return raw.trim()

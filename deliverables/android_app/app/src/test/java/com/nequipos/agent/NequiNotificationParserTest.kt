@@ -116,4 +116,41 @@ class NequiNotificationParserTest {
             )
         )
     }
+
+    @Test
+    fun `parses Nequi Negocios QR SMS and ignores unrelated or OTP SMS`() {
+        val smsQr = NequiNotificationParser.parseSms(
+            senderAddress = "85594",
+            body = "Nequi: Recibiste un pago de $35.000 en tu QR Negocios. Ref: M12345678",
+            capturedAtEpochMs = 1715000000000L
+        )
+        assertNotNull(smsQr)
+        assertEquals(BigDecimal("35000"), smsQr!!.amountCop)
+        assertEquals("Cliente QR/SMS", smsQr.senderName)
+
+        val smsWithSender = NequiNotificationParser.parseSms(
+            senderAddress = "Nequi",
+            body = "Recibiste $48.500 de Ana Lucia Gomez en tu Nequi.",
+            capturedAtEpochMs = 1715000000000L
+        )
+        assertNotNull(smsWithSender)
+        assertEquals(BigDecimal("48500"), smsWithSender!!.amountCop)
+        assertEquals("Ana Lucia Gomez", smsWithSender.senderName)
+
+        assertNull(
+            NequiNotificationParser.parseSms(
+                senderAddress = "85594",
+                body = "Nequi: Tu clave dinamica es 123456. No la compartas.",
+                capturedAtEpochMs = 1715000000000L
+            )
+        )
+
+        assertNull(
+            NequiNotificationParser.parseSms(
+                senderAddress = "3001234567",
+                body = "Hola, ya te pagué $35.000 en efectivo.",
+                capturedAtEpochMs = 1715000000000L
+            )
+        )
+    }
 }

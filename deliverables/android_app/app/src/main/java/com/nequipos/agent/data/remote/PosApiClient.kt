@@ -105,7 +105,9 @@ class PosApiClient {
         listenerConnected: Boolean,
         batteryUnrestricted: Boolean,
         pendingQueueCount: Int,
-        lastEventText: String = ""
+        lastEventText: String = "",
+        smsCaptureEnabled: Boolean = false,
+        smsPermissionGranted: Boolean = false
     ): Boolean {
         if (!config.isConfigured) return false
 
@@ -119,6 +121,8 @@ class PosApiClient {
             put("battery_unrestricted", batteryUnrestricted)
             put("pending_queue_count", pendingQueueCount)
             put("last_event_text", lastEventText)
+            put("sms_capture_enabled", smsCaptureEnabled)
+            put("sms_permission_granted", smsPermissionGranted)
         }.toString()
 
         val request = Request.Builder()

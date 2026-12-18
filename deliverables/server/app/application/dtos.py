@@ -59,6 +59,8 @@ class DeviceHeartbeatIn(BaseModel):
     battery_unrestricted: bool = False
     pending_queue_count: int = 0
     last_event_text: str = ""
+    sms_capture_enabled: bool = False
+    sms_permission_granted: bool = False
 
 
 class AndroidDeviceOut(BaseModel):
@@ -75,6 +77,8 @@ class AndroidDeviceOut(BaseModel):
     status_code: str
     status_label: str
     last_event_text: str
+    sms_capture_enabled: bool = False
+    sms_permission_granted: bool = False
 
 
 class PosClientOut(BaseModel):
@@ -134,6 +138,7 @@ class DepositOut(BaseModel):
     tts_phrase: str
     audio_url: Optional[str]
     source: DepositSource
+    confirmed_channels: List[str] = Field(default_factory=list)
     captured_at: datetime
     received_at: datetime
 
@@ -197,4 +202,39 @@ class UpdateInstallOut(BaseModel):
     status: str
     message: str
     target_version: str
+
+
+class EmailConfigOut(BaseModel):
+    email_enabled: bool
+    email_imap_host: str
+    email_imap_port: int
+    email_username: str
+    email_password_configured: bool
+    email_account_alias: str
+    email_poll_seconds: int
+    email_folder: str
+    email_last_uid: int
+    runtime_state: str
+    runtime_message: str
+    last_checked_at: Optional[str] = None
+    captured_count: int = 0
+    dedup_count: int = 0
+
+
+class UpdateEmailConfigIn(BaseModel):
+    email_enabled: Optional[bool] = None
+    email_imap_host: Optional[str] = Field(default=None, min_length=3, max_length=160)
+    email_imap_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    email_username: Optional[str] = Field(default=None, max_length=160)
+    email_password: Optional[str] = Field(default=None, max_length=255)
+    clear_password: bool = False
+    email_account_alias: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    email_poll_seconds: Optional[int] = Field(default=None, ge=15, le=600)
+    email_folder: Optional[str] = Field(default=None, min_length=1, max_length=80)
+    reset_cursor: bool = False
+
+
+class EmailTestResultOut(BaseModel):
+    ok: bool
+    message: str
 

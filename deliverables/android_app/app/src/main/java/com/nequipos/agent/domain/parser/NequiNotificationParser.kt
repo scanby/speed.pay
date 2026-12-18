@@ -7,12 +7,36 @@ object NequiNotificationParser {
 
     const val NEQUI_PACKAGE_NAME = "com.nequi.MobileApp"
 
+    private val KNOWN_NEQUI_SMS_SENDERS = setOf(
+        "85594",
+        "890888",
+        "8595",
+        "87700",
+        "85432",
+        "898999",
+        "85784",
+        "87400"
+    )
+
     fun isNequiPackage(packageName: String?): Boolean {
         val pkg = packageName?.trim()?.lowercase() ?: return false
         if (pkg == "com.nequipos.agent") return false
         return pkg == NEQUI_PACKAGE_NAME.lowercase() ||
             pkg.startsWith("com.nequi") ||
             pkg.startsWith("co.com.nequi")
+    }
+
+    fun isLikelyNequiSms(senderAddress: String?, body: String): Boolean {
+        val cleanSender = senderAddress?.trim().orEmpty()
+        val digitsSender = cleanSender.filter { it.isDigit() }
+        val lowerSender = cleanSender.lowercase()
+        val lowerBody = body.lowercase()
+        if (lowerBody.isBlank()) return false
+        if (lowerSender.contains("nequi")) return true
+        if (KNOWN_NEQUI_SMS_SENDERS.any { digitsSender == it || digitsSender.endsWith(it) }) {
+            return true
+        }
+        return lowerBody.contains("nequi")
     }
 
     private val DECORATIVE_TITLE_PREFIX = Regex(
@@ -47,6 +71,12 @@ object NequiNotificationParser {
         options = setOf(RegexOption.IGNORE_CASE)
     )
 
+    // 5) Patrones específicos de SMS Nequi Negocios / QR / Llaves
+    private val PATTERN_SMS_PAID = Regex(
+        pattern = """(?:te\s+pagaron|recibiste\s+(?:un\s+)?pago|pago\s+(?:qr|recibido|exitoso|por\s+llave)|venta\s+por|abono\s+de|nuevo\s+pago|pag[oó]\s+tu\s+qr)$OPTIONAL_FILLER\s*(?:por|de|por\s+valor\s+de)?\s*(?:\$|COP)?\s*(\d[\d.,]+)""",
+        options = setOf(RegexOption.IGNORE_CASE)
+    )
+
     private val NEGATIVE_KEYWORDS = listOf(
         "enviaste",
         "pagaste",
@@ -61,6 +91,8 @@ object NequiNotificationParser {
         "codigo de verificacion",
         "clave dinámica",
         "clave dinamica",
+        "no la compartas",
+        "tu clave es",
         "recuerda pagar",
         "paga tu"
     )
@@ -123,6 +155,42 @@ object NequiNotificationParser {
                 if (amount != null && amount > BigDecimal.ZERO) {
                     return ParsedNequiDeposit(amount, "Cliente Nequi", combined, capturedAtEpochMs)
                 }
+            }
+        }
+
+        return null
+    }
+
+    fun parseSms(senderAddress: String?, body: String, capturedAtEpochMs: Long): ParsedNequiDeposit? {
+        val cleanBody = body.replace(Regex("\\s+"), " ").trim()
+        if (cleanBody.isEmpty()) return null
+        if (!isLikelyNequiSms(senderAddress, cleanBody)) return null
+
+        val lower = cleanBody.lowercase()
+        if (NEGATIVE_KEYWORDS.any { lower.contains(it) }) {
+            return null
+        }
+
+        // Reutiliza las reglas principales (captura monto + remitente si el SMS lo trae)
+        parse(title = "Nequi", body = cleanBody, capturedAtEpochMs = capturedAtEpochMs)?.let { parsed ->
+            val smsSender = if (parsed.senderName == "Cliente Nequi" && lower.contains("qr")) {
+                "Cliente QR/SMS"
+            } else {
+                parsed.senderName
+            }
+            return parsed.copy(senderName = smsSender, rawNotification = cleanBody)
+        }
+
+        PATTERN_SMS_PAID.find(cleanBody)?.let { match ->
+            val amount = normalizeColombianAmount(match.groupValues[1])
+            if (amount != null && amount > BigDecimal.ZERO) {
+                val genericLabel = if (lower.contains("qr")) "Cliente QR/SMS" else "Cliente Nequi"
+                return ParsedNequiDeposit(
+                    amountCop = amount,
+                    senderName = genericLabel,
+                    rawNotification = cleanBody,
+                    capturedAtEpochMs = capturedAtEpochMs
+                )
             }
         }
 

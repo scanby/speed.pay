@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import List, Optional
 
@@ -18,6 +18,8 @@ from app.application.dtos import (
     DepositIngestIn,
     DepositOut,
     DevicesOverviewOut,
+    EmailConfigOut,
+    EmailTestResultOut,
     LoginIn,
     NequiAccountIn,
     NequiAccountOut,
@@ -27,6 +29,7 @@ from app.application.dtos import (
     SetupAdminIn,
     UpdateCheckOut,
     UpdateConfigIn,
+    UpdateEmailConfigIn,
     UpdateInstallOut,
     UserOut,
 )
@@ -56,10 +59,13 @@ from app.domain.repositories import (
 from app.domain.services import (
     build_tts_phrase,
     compute_idempotency_hash,
+    find_cross_channel_duplicate,
     monto_a_letras,
+    parse_confirmed_channels,
 )
 from app.infrastructure.config import detect_lan_ip, logger, settings
 from app.infrastructure.device_registry import device_registry
+from app.infrastructure.email_listener import EmailImapService, email_runtime_tracker
 from app.infrastructure.security import (
     create_access_token,
     generate_device_api_token,
@@ -101,6 +107,7 @@ def _to_local_str(dt: datetime) -> str:
 
 def _to_deposit_out(tx: DepositTransaction) -> DepositOut:
     audio_url = f"/static/audio/{tx.audio_filename}" if tx.audio_filename else None
+    channels = parse_confirmed_channels(tx.confirmed_channels, tx.source)
     return DepositOut(
         id=tx.id or 0,
         idempotency_hash=tx.idempotency_hash,
@@ -112,6 +119,7 @@ def _to_deposit_out(tx: DepositTransaction) -> DepositOut:
         tts_phrase=f"Pago por el valor de {tx.amount_words}",
         audio_url=audio_url,
         source=tx.source,
+        confirmed_channels=channels,
         captured_at=_as_utc(tx.captured_at),
         received_at=_as_utc(tx.received_at),
     )
@@ -215,9 +223,73 @@ class DepositUseCases:
             window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
         )
 
-        if self._tx.exists_by_hash(tx_hash):
+        existing_exact = self._tx.get_by_hash(tx_hash)
+        if existing_exact:
+            if existing_exact.id is not None:
+                channels_now = parse_confirmed_channels(existing_exact.confirmed_channels, existing_exact.source)
+                if payload.source.value not in channels_now:
+                    self._tx.append_confirmed_channel(existing_exact.id, payload.source.value)
+                    self._audit.record(
+                        AuditLog(
+                            id=None,
+                            actor_username="MULTI_CHANNEL_DEDUP",
+                            action="DEPOSIT_CONFIRMED_SECOND_CHANNEL",
+                            details=(
+                                f"Tx={existing_exact.id} Monto={payload.amount_cop} "
+                                f"CanalExtra={payload.source.value}"
+                            ),
+                            ip_address=client_ip,
+                        )
+                    )
             logger.info("Depósito duplicado bloqueado por idempotencia SHA-256: %s", tx_hash[:16])
             raise DuplicateTransactionError(tx_hash)
+
+        # Capa 2: Deduplicación semántica multicanal (Push / SMS / Email) en ventana deslizante
+        captured_utc_naive = _to_naive_utc(payload.captured_at)
+        dedup_window = max(settings.IDEMPOTENCY_WINDOW_SECONDS, settings.CROSS_CHANNEL_DEDUP_WINDOW_SECONDS)
+        # Ventana amplia para permitir coincidencia por referencia o cercanía temporal
+        lookup_start = captured_utc_naive - timedelta(seconds=max(dedup_window, 1800))
+        lookup_end = captured_utc_naive + timedelta(seconds=max(dedup_window, 1800))
+        candidates = self._tx.list_candidates_for_dedup(
+            account_id=account.id or 0,
+            amount_cop=payload.amount_cop,
+            start_utc=lookup_start,
+            end_utc=lookup_end,
+        )
+        matched_tx = find_cross_channel_duplicate(
+            candidates,
+            account_id=account.id or 0,
+            sender_name=payload.sender_name,
+            amount_cop=payload.amount_cop,
+            raw_notification=payload.raw_notification,
+            source=payload.source,
+            captured_at=captured_utc_naive,
+            window_seconds=dedup_window,
+            same_channel_window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
+        )
+        if matched_tx is not None:
+            if matched_tx.id is not None:
+                self._tx.append_confirmed_channel(matched_tx.id, payload.source.value)
+            logger.info(
+                "Depósito duplicado multicanal correlacionado con tx=%s (%s -> %s, $%s)",
+                matched_tx.id,
+                matched_tx.source.value,
+                payload.source.value,
+                payload.amount_cop,
+            )
+            self._audit.record(
+                AuditLog(
+                    id=None,
+                    actor_username="MULTI_CHANNEL_DEDUP",
+                    action="DEPOSIT_CROSS_CHANNEL_DEDUP",
+                    details=(
+                        f"Tx={matched_tx.id} Alias={account.alias} Monto={payload.amount_cop} "
+                        f"Base={matched_tx.source.value} Duplicado={payload.source.value}"
+                    ),
+                    ip_address=client_ip,
+                )
+            )
+            raise DuplicateTransactionError(matched_tx.idempotency_hash)
 
         amount_words = monto_a_letras(payload.amount_cop)
         tts_phrase = build_tts_phrase(payload.amount_cop)
@@ -243,8 +315,9 @@ class DepositUseCases:
                 raw_notification=payload.raw_notification,
                 source=payload.source,
                 audio_filename=audio_filename,
-                captured_at=_to_naive_utc(payload.captured_at),
+                captured_at=captured_utc_naive,
                 received_at=datetime.utcnow(),
+                confirmed_channels=payload.source.value,
             )
         )
 
@@ -304,10 +377,12 @@ class DepositUseCases:
             "Remitente",
             "Monto COP",
             "Monto en Letras",
-            "Origen",
+            "Origen Principal",
+            "Canales Confirmados",
             "Hash Idempotencia SHA-256",
         ])
         for tx in rows:
+            channels = ",".join(parse_confirmed_channels(tx.confirmed_channels, tx.source))
             writer.writerow([
                 tx.id,
                 _to_local_str(tx.captured_at),
@@ -317,6 +392,7 @@ class DepositUseCases:
                 f"{tx.amount_cop:.2f}",
                 tx.amount_words,
                 tx.source.value,
+                channels,
                 tx.idempotency_hash,
             ])
         return buffer.getvalue()
@@ -399,6 +475,8 @@ class AdminUseCases:
                 status_code=d.status_code(),
                 status_label=d.status_label(),
                 last_event_text=d.last_event_text,
+                sms_capture_enabled=d.sms_capture_enabled,
+                sms_permission_granted=d.sms_permission_granted,
             )
             for d in devices
         ]
@@ -507,6 +585,15 @@ class AdminUseCases:
                     if payload.auto_update_enabled is not None
                     else current.auto_update_enabled
                 ),
+                email_enabled=current.email_enabled,
+                email_imap_host=current.email_imap_host,
+                email_imap_port=current.email_imap_port,
+                email_username=current.email_username,
+                email_password=current.email_password,
+                email_account_alias=current.email_account_alias,
+                email_poll_seconds=current.email_poll_seconds,
+                email_folder=current.email_folder,
+                email_last_uid=current.email_last_uid,
             )
         )
         self._audit.record(
@@ -530,6 +617,15 @@ class AdminUseCases:
                 tts_voice=current.tts_voice,
                 github_repo=current.github_repo,
                 auto_update_enabled=current.auto_update_enabled,
+                email_enabled=current.email_enabled,
+                email_imap_host=current.email_imap_host,
+                email_imap_port=current.email_imap_port,
+                email_username=current.email_username,
+                email_password=current.email_password,
+                email_account_alias=current.email_account_alias,
+                email_poll_seconds=current.email_poll_seconds,
+                email_folder=current.email_folder,
+                email_last_uid=current.email_last_uid,
             )
         )
         self._audit.record(
@@ -650,3 +746,102 @@ class AdminUseCases:
         }
         await self._ws.broadcast_deposit(payload)
         return payload
+
+    def get_email_config(self) -> EmailConfigOut:
+        cfg = self._config.get_settings()
+        snap = email_runtime_tracker.snapshot()
+        return EmailConfigOut(
+            email_enabled=cfg.email_enabled,
+            email_imap_host=cfg.email_imap_host,
+            email_imap_port=cfg.email_imap_port,
+            email_username=cfg.email_username,
+            email_password_configured=bool(cfg.email_password),
+            email_account_alias=cfg.email_account_alias,
+            email_poll_seconds=cfg.email_poll_seconds,
+            email_folder=cfg.email_folder,
+            email_last_uid=cfg.email_last_uid,
+            runtime_state=str(snap["state"]),
+            runtime_message=str(snap["message"]),
+            last_checked_at=snap["last_checked_at"],
+            captured_count=int(snap["captured_count"]),
+            dedup_count=int(snap["dedup_count"]),
+        )
+
+    def update_email_config(
+        self,
+        payload: UpdateEmailConfigIn,
+        actor: str,
+        client_ip: str,
+    ) -> EmailConfigOut:
+        current = self._config.get_settings()
+        new_password = current.email_password
+        if payload.clear_password:
+            new_password = ""
+        elif payload.email_password is not None and payload.email_password != "":
+            new_password = payload.email_password
+
+        new_username = payload.email_username.strip() if payload.email_username is not None else current.email_username
+        new_host = payload.email_imap_host.strip() if payload.email_imap_host is not None else current.email_imap_host
+        new_folder = payload.email_folder.strip() if payload.email_folder is not None else current.email_folder
+        reset_needed = payload.reset_cursor or new_username != current.email_username or new_folder != current.email_folder
+        new_enabled = payload.email_enabled if payload.email_enabled is not None else current.email_enabled
+
+        saved = self._config.save_settings(
+            ServerSettings(
+                api_token=current.api_token,
+                server_port=current.server_port,
+                tts_enabled=current.tts_enabled,
+                tts_voice=current.tts_voice,
+                github_repo=current.github_repo,
+                auto_update_enabled=current.auto_update_enabled,
+                email_enabled=new_enabled,
+                email_imap_host=new_host,
+                email_imap_port=payload.email_imap_port if payload.email_imap_port is not None else current.email_imap_port,
+                email_username=new_username,
+                email_password=new_password,
+                email_account_alias=(
+                    payload.email_account_alias.strip()
+                    if payload.email_account_alias is not None
+                    else current.email_account_alias
+                ),
+                email_poll_seconds=(
+                    payload.email_poll_seconds
+                    if payload.email_poll_seconds is not None
+                    else current.email_poll_seconds
+                ),
+                email_folder=new_folder,
+                email_last_uid=0 if reset_needed else current.email_last_uid,
+            )
+        )
+        if not saved.email_enabled:
+            email_runtime_tracker.set_status("disabled", "Canal correo IMAP desactivado (opcional)")
+        else:
+            email_runtime_tracker.set_status("active", f"Esperando próximo ciclo IMAP ({saved.email_username})")
+
+        self._audit.record(
+            AuditLog(
+                id=None,
+                actor_username=actor,
+                action="UPDATE_EMAIL_CONFIG",
+                details=f"Enabled={saved.email_enabled} Host={saved.email_imap_host}:{saved.email_imap_port} User={saved.email_username}",
+                ip_address=client_ip,
+            )
+        )
+        return self.get_email_config()
+
+    async def test_email_config(self, payload: UpdateEmailConfigIn) -> EmailTestResultOut:
+        current = self._config.get_settings()
+        host = (payload.email_imap_host or current.email_imap_host).strip()
+        port = payload.email_imap_port or current.email_imap_port
+        username = (payload.email_username if payload.email_username is not None else current.email_username).strip()
+        password = payload.email_password if (payload.email_password is not None and payload.email_password != "") else current.email_password
+        folder = (payload.email_folder or current.email_folder).strip() or "INBOX"
+        ok, msg = await asyncio.to_thread(
+            EmailImapService.test_connection,
+            host,
+            port,
+            username,
+            password,
+            folder,
+        )
+        return EmailTestResultOut(ok=ok, message=msg)

@@ -100,6 +100,8 @@ def device_heartbeat(payload: DeviceHeartbeatIn, request: Request) -> dict:
         battery_unrestricted=payload.battery_unrestricted,
         pending_queue_count=payload.pending_queue_count,
         last_event_text=payload.last_event_text,
+        sms_capture_enabled=payload.sms_capture_enabled,
+        sms_permission_granted=payload.sms_permission_granted,
     )
     return {
         "status": "ok",

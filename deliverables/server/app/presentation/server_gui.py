@@ -25,7 +25,8 @@ try:
 except Exception:  # pragma: no cover
     pystray = None
 
-from app.domain.entities import AuditLog, User, UserRole
+from app.domain.entities import AuditLog, ServerSettings, User, UserRole
+from app.domain.services import parse_confirmed_channels
 from app.infrastructure.config import (
     detect_all_lan_ips,
     detect_lan_ip,
@@ -35,6 +36,7 @@ from app.infrastructure.config import (
 )
 from app.infrastructure.database import SessionLocal
 from app.infrastructure.device_registry import device_registry
+from app.infrastructure.email_listener import EmailImapService, email_runtime_tracker
 from app.infrastructure.repositories_impl import (
     SqlAlchemyAuditRepository,
     SqlAlchemyConfigRepository,
@@ -155,14 +157,17 @@ class ServerControlGui:
 
         self.tab_network = tk.Frame(self.notebook, bg="#F8FAFC")
         self.tab_users = tk.Frame(self.notebook, bg="#F8FAFC")
+        self.tab_email = tk.Frame(self.notebook, bg="#F8FAFC")
         self.tab_logs = tk.Frame(self.notebook, bg="#F8FAFC")
 
         self.notebook.add(self.tab_network, text="Red, Enlace y Arranque")
         self.notebook.add(self.tab_users, text="Gestión de Usuarios")
+        self.notebook.add(self.tab_email, text="Correo IMAP (Respaldo)")
         self.notebook.add(self.tab_logs, text="Pagos de Hoy y Registro")
 
         self._build_network_tab()
         self._build_users_tab()
+        self._build_email_tab()
         self._build_logs_tab()
 
         # Barra inferior
@@ -691,6 +696,276 @@ class ServerControlGui:
         except Exception:
             pass
 
+    def _build_email_tab(self) -> None:
+        container = tk.Frame(self.tab_email, bg="#F8FAFC", padx=14, pady=12)
+        container.pack(fill="both", expand=True)
+
+        card = tk.Frame(container, bg="#FFFFFF", bd=1, relief="solid", padx=16, pady=14)
+        card.pack(fill="x", pady=(0, 10))
+
+        tk.Label(
+            card,
+            text="Canal de Respaldo por Correo Electrónico (IMAP TLS)",
+            font=("Segoe UI", 11, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+        ).pack(anchor="w")
+        tk.Label(
+            card,
+            text=(
+                "Opcional: monitorea correos de notificación de Nequi/Nequi Negocios y los correlaciona "
+                "sin duplicar pagos ya capturados por Push o SMS. En Gmail/Outlook usa una Contraseña de Aplicación."
+            ),
+            font=("Segoe UI", 8),
+            bg="#FFFFFF",
+            fg="#64748B",
+            wraplength=860,
+            justify="left",
+        ).pack(anchor="w", pady=(2, 10))
+
+        self.email_enabled_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            card,
+            text="Activar lectura automática de correo electrónico (EMAIL_IMAP)",
+            variable=self.email_enabled_var,
+            bg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            fg="#0F172A",
+        ).pack(anchor="w", pady=(0, 8))
+
+        presets_row = tk.Frame(card, bg="#FFFFFF")
+        presets_row.pack(fill="x", pady=(0, 8))
+        tk.Label(
+            presets_row,
+            text="Preajuste rápido:",
+            font=("Segoe UI", 8),
+            bg="#FFFFFF",
+            fg="#475569",
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            presets_row,
+            text="Gmail (imap.gmail.com)",
+            command=lambda: self._apply_email_preset("imap.gmail.com", 993),
+            bg="#F1F5F9",
+            fg="#0F172A",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=2,
+            relief="flat",
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            presets_row,
+            text="Outlook / Office 365",
+            command=lambda: self._apply_email_preset("outlook.office365.com", 993),
+            bg="#F1F5F9",
+            fg="#0F172A",
+            font=("Segoe UI", 8),
+            padx=8,
+            pady=2,
+            relief="flat",
+        ).pack(side="left")
+
+        grid = tk.Frame(card, bg="#FFFFFF")
+        grid.pack(fill="x")
+        for c in (1, 3):
+            grid.columnconfigure(c, weight=1)
+
+        self.email_host_var = tk.StringVar(value="imap.gmail.com")
+        self.email_port_var = tk.StringVar(value="993")
+        self.email_folder_var = tk.StringVar(value="INBOX")
+        self.email_alias_var = tk.StringVar(value="Caja Principal")
+        self.email_poll_var = tk.StringVar(value="25")
+        self.email_user_var = tk.StringVar(value="")
+        self.email_pass_var = tk.StringVar(value="")
+
+        def _lbl(r: int, c: int, txt: str) -> None:
+            tk.Label(grid, text=txt, font=("Segoe UI", 8, "bold"), bg="#FFFFFF", fg="#334155").grid(
+                row=r, column=c, sticky="w", padx=(0, 8), pady=5
+            )
+
+        _lbl(0, 0, "Servidor IMAP:")
+        tk.Entry(grid, textvariable=self.email_host_var).grid(row=0, column=1, sticky="ew", padx=(0, 14), pady=5)
+        _lbl(0, 2, "Puerto SSL:")
+        tk.Entry(grid, textvariable=self.email_port_var, width=10).grid(row=0, column=3, sticky="w", pady=5)
+
+        _lbl(1, 0, "Correo electrónico:")
+        tk.Entry(grid, textvariable=self.email_user_var).grid(row=1, column=1, sticky="ew", padx=(0, 14), pady=5)
+        _lbl(1, 2, "Clave de aplicación:")
+        tk.Entry(grid, textvariable=self.email_pass_var, show="*").grid(row=1, column=3, sticky="ew", pady=5)
+
+        _lbl(2, 0, "Alias Cuenta Nequi:")
+        tk.Entry(grid, textvariable=self.email_alias_var).grid(row=2, column=1, sticky="ew", padx=(0, 14), pady=5)
+        _lbl(2, 2, "Carpeta / Intervalo (s):")
+        sub_row = tk.Frame(grid, bg="#FFFFFF")
+        sub_row.grid(row=2, column=3, sticky="ew", pady=5)
+        tk.Entry(sub_row, textvariable=self.email_folder_var, width=14).pack(side="left", padx=(0, 8))
+        tk.Entry(sub_row, textvariable=self.email_poll_var, width=6).pack(side="left")
+
+        btn_row = tk.Frame(card, bg="#FFFFFF")
+        btn_row.pack(fill="x", pady=(12, 4))
+        tk.Button(
+            btn_row,
+            text="Guardar Configuración IMAP",
+            command=self._save_email_settings,
+            bg="#DA0081",
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=5,
+            relief="flat",
+        ).pack(side="left", padx=(0, 8))
+        tk.Button(
+            btn_row,
+            text="Probar Conexión IMAP",
+            command=self._test_email_connection,
+            bg="#0F172A",
+            fg="#FFFFFF",
+            font=("Segoe UI", 9, "bold"),
+            padx=12,
+            pady=5,
+            relief="flat",
+        ).pack(side="left")
+
+        self.email_feedback_var = tk.StringVar(
+            value="Deja 'Clave de aplicación' en blanco al editar si ya guardaste una."
+        )
+        tk.Label(
+            card,
+            textvariable=self.email_feedback_var,
+            font=("Segoe UI", 8),
+            bg="#FFFFFF",
+            fg="#475569",
+        ).pack(anchor="w", pady=(4, 0))
+
+        status_card = tk.Frame(container, bg="#FFFFFF", bd=1, relief="solid", padx=16, pady=12)
+        status_card.pack(fill="x")
+        tk.Label(
+            status_card,
+            text="Estado del Monitor IMAP en Tiempo Real",
+            font=("Segoe UI", 10, "bold"),
+            bg="#FFFFFF",
+            fg="#0F172A",
+        ).pack(anchor="w", pady=(0, 6))
+        self.email_status_var = tk.StringVar(value="Canal correo IMAP desactivado (opcional)")
+        self.email_stats_var = tk.StringVar(value="Pagos capturados por correo: 0 · Duplicados correlacionados: 0")
+        tk.Label(
+            status_card,
+            textvariable=self.email_status_var,
+            font=("Segoe UI", 9, "bold"),
+            bg="#FFFFFF",
+            fg="#334155",
+            wraplength=860,
+            justify="left",
+        ).pack(anchor="w")
+        tk.Label(
+            status_card,
+            textvariable=self.email_stats_var,
+            font=("Segoe UI", 8),
+            bg="#FFFFFF",
+            fg="#64748B",
+        ).pack(anchor="w", pady=(4, 0))
+
+    def _apply_email_preset(self, host: str, port: int) -> None:
+        self.email_host_var.set(host)
+        self.email_port_var.set(str(port))
+
+    def _load_email_settings_into_form(self) -> None:
+        try:
+            with SessionLocal() as db:
+                cfg = SqlAlchemyConfigRepository(db).get_settings()
+            self.email_enabled_var.set(bool(cfg.email_enabled))
+            self.email_host_var.set(cfg.email_imap_host)
+            self.email_port_var.set(str(cfg.email_imap_port))
+            self.email_folder_var.set(cfg.email_folder)
+            self.email_alias_var.set(cfg.email_account_alias)
+            self.email_poll_var.set(str(cfg.email_poll_seconds))
+            self.email_user_var.set(cfg.email_username)
+            self.email_pass_var.set("")
+            if cfg.email_password:
+                self.email_feedback_var.set("Contraseña de aplicación ya guardada (deja vacío para conservarla).")
+        except Exception as exc:
+            self.email_feedback_var.set(f"Error cargando configuración IMAP: {exc}")
+
+    def _save_email_settings(self) -> None:
+        try:
+            port = int(self.email_port_var.get().strip() or "993")
+            poll_s = max(15, int(self.email_poll_var.get().strip() or "25"))
+            host = self.email_host_var.get().strip() or "imap.gmail.com"
+            folder = self.email_folder_var.get().strip() or "INBOX"
+            alias = self.email_alias_var.get().strip() or "Caja Principal"
+            username = self.email_user_var.get().strip()
+            entered_pwd = self.email_pass_var.get()
+            enabled = bool(self.email_enabled_var.get())
+
+            with SessionLocal() as db:
+                repo = SqlAlchemyConfigRepository(db)
+                current = repo.get_settings()
+                pwd_to_store = entered_pwd if entered_pwd != "" else current.email_password
+                reset_cursor = username != current.email_username or folder != current.email_folder
+                repo.save_settings(
+                    ServerSettings(
+                        api_token=current.api_token,
+                        server_port=current.server_port,
+                        tts_enabled=current.tts_enabled,
+                        tts_voice=current.tts_voice,
+                        github_repo=current.github_repo,
+                        auto_update_enabled=current.auto_update_enabled,
+                        email_enabled=enabled,
+                        email_imap_host=host,
+                        email_imap_port=port,
+                        email_username=username,
+                        email_password=pwd_to_store,
+                        email_account_alias=alias,
+                        email_poll_seconds=poll_s,
+                        email_folder=folder,
+                        email_last_uid=0 if reset_cursor else current.email_last_uid,
+                    )
+                )
+                SqlAlchemyAuditRepository(db).record(
+                    AuditLog(
+                        id=None,
+                        actor_username="SERVER_GUI",
+                        action="GUI_UPDATE_EMAIL_CONFIG",
+                        details=f"Enabled={enabled} Host={host}:{port} User={username}",
+                        ip_address="127.0.0.1",
+                    )
+                )
+            self.email_pass_var.set("")
+            if enabled:
+                email_runtime_tracker.set_status("active", f"Activado: esperando lectura de {username} ({folder})")
+                self.email_feedback_var.set("Configuración IMAP guardada y canal activado.")
+            else:
+                email_runtime_tracker.set_status("disabled", "Canal correo IMAP desactivado (opcional)")
+                self.email_feedback_var.set("Configuración IMAP guardada (canal desactivado).")
+        except Exception as exc:
+            self.email_feedback_var.set(f"Error guardando IMAP: {exc}")
+
+    def _test_email_connection(self) -> None:
+        host = self.email_host_var.get().strip() or "imap.gmail.com"
+        folder = self.email_folder_var.get().strip() or "INBOX"
+        username = self.email_user_var.get().strip()
+        entered_pwd = self.email_pass_var.get()
+        try:
+            port = int(self.email_port_var.get().strip() or "993")
+        except ValueError:
+            self.email_feedback_var.set("El puerto IMAP debe ser un número (normalmente 993).")
+            return
+
+        if not entered_pwd:
+            try:
+                with SessionLocal() as db:
+                    entered_pwd = SqlAlchemyConfigRepository(db).get_settings().email_password
+            except Exception:
+                pass
+
+        self.email_feedback_var.set("Probando conexión TLS con el servidor IMAP...")
+
+        def _worker() -> None:
+            ok, msg = EmailImapService.test_connection(host, port, username, entered_pwd, folder)
+            self.root.after(0, lambda: self.email_feedback_var.set(("OK · " if ok else "Error · ") + msg))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _toggle_token_visibility(self) -> None:
         self._token_visible = not self._token_visible
         self._update_token_label()
@@ -1005,17 +1280,38 @@ class ServerControlGui:
                     ),
                 )
 
+            # Estado del monitor IMAP (Fase 3)
+            snap = email_runtime_tracker.snapshot()
+            self.email_status_var.set(str(snap["message"]))
+            self.email_stats_var.set(
+                f"Pagos capturados por correo: {snap['captured_count']} · "
+                f"Duplicados correlacionados: {snap['dedup_count']}"
+            )
+
             # Movimientos del día
             self.today_kpi_var.set(f"Hoy: {tx_count} pagos · Total: {_format_cop(Decimal(tx_total_str))}")
             for row_id in self.tx_tree.get_children():
                 self.tx_tree.delete(row_id)
             for tx in today_items:
+                ch_labels = []
+                for c in parse_confirmed_channels(tx.confirmed_channels, tx.source):
+                    if c == "ANDROID_NOTIFICATION":
+                        ch_labels.append("Push")
+                    elif c == "ANDROID_SMS":
+                        ch_labels.append("SMS")
+                    elif c == "EMAIL_IMAP":
+                        ch_labels.append("Email")
+                    elif c == "MANUAL_TEST":
+                        ch_labels.append("Prueba")
+                    else:
+                        ch_labels.append(c)
+                alias_with_ch = f"{tx.account_alias} ({' + '.join(ch_labels)})" if ch_labels else tx.account_alias
                 self.tx_tree.insert(
                     "",
                     "end",
                     values=(
                         _format_local_time(tx.captured_at),
-                        tx.account_alias,
+                        alias_with_ch,
                         tx.sender_name,
                         _format_cop(tx.amount_cop),
                     ),
@@ -1117,6 +1413,7 @@ class ServerControlGui:
     def run(self) -> None:
         self._start_tray_if_available()
         self._refresh_users_table()
+        self._load_email_settings_into_form()
         self._periodic_refresh()
         if self._start_minimized and self._tray_icon is not None:
             self.root.withdraw()

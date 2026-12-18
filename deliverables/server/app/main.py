@@ -18,11 +18,22 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.application.dtos import DepositIngestIn
+from app.application.use_cases import DepositUseCases
+from app.domain.entities import DepositSource, ServerSettings
+from app.domain.exceptions import DuplicateTransactionError
 from app.infrastructure.config import detect_lan_ip, logger, settings
 from app.infrastructure.database import SessionLocal, init_database
 from app.infrastructure.device_registry import device_registry
-from app.infrastructure.repositories_impl import SqlAlchemyConfigRepository
+from app.infrastructure.email_listener import EmailImapService, email_runtime_tracker
+from app.infrastructure.repositories_impl import (
+    SqlAlchemyAccountRepository,
+    SqlAlchemyAuditRepository,
+    SqlAlchemyConfigRepository,
+    SqlAlchemyTransactionRepository,
+)
 from app.infrastructure.socketio_manager import socket_manager
+from app.infrastructure.tts_service import WindowsTtsService
 from app.infrastructure.updater_service import (
     UnattendedUpdaterService,
     get_installed_version,
@@ -57,6 +68,102 @@ async def _unattended_auto_update_loop() -> None:
         await asyncio.sleep(6 * 3600)
 
 
+async def _email_imap_poll_loop() -> None:
+    """Monitorea en segundo plano el correo IMAP configurado y envía depósitos al flujo único deduplicado."""
+    await asyncio.sleep(5)
+    tts_service = WindowsTtsService()
+    while True:
+        poll_seconds = 15
+        try:
+            with SessionLocal() as db:
+                cfg_repo = SqlAlchemyConfigRepository(db)
+                cfg = cfg_repo.get_settings()
+
+            if not cfg.email_enabled:
+                email_runtime_tracker.set_status("disabled", "Canal correo IMAP desactivado (opcional)")
+                await asyncio.sleep(10)
+                continue
+
+            poll_seconds = max(15, int(cfg.email_poll_seconds or 25))
+            if not cfg.email_username or not cfg.email_password:
+                email_runtime_tracker.set_status("error", "Falta correo o contraseña de aplicación IMAP")
+                await asyncio.sleep(15)
+                continue
+
+            parsed_items, new_last_uid = await asyncio.to_thread(EmailImapService.fetch_new_deposits, cfg)
+
+            if new_last_uid != cfg.email_last_uid:
+                with SessionLocal() as db:
+                    cfg_repo = SqlAlchemyConfigRepository(db)
+                    fresh = cfg_repo.get_settings()
+                    cfg_repo.save_settings(
+                        ServerSettings(
+                            api_token=fresh.api_token,
+                            server_port=fresh.server_port,
+                            tts_enabled=fresh.tts_enabled,
+                            tts_voice=fresh.tts_voice,
+                            github_repo=fresh.github_repo,
+                            auto_update_enabled=fresh.auto_update_enabled,
+                            email_enabled=fresh.email_enabled,
+                            email_imap_host=fresh.email_imap_host,
+                            email_imap_port=fresh.email_imap_port,
+                            email_username=fresh.email_username,
+                            email_password=fresh.email_password,
+                            email_account_alias=fresh.email_account_alias,
+                            email_poll_seconds=fresh.email_poll_seconds,
+                            email_folder=fresh.email_folder,
+                            email_last_uid=new_last_uid,
+                        )
+                    )
+
+            for item in parsed_items:
+                try:
+                    with SessionLocal() as db:
+                        uc = DepositUseCases(
+                            tx_repo=SqlAlchemyTransactionRepository(db),
+                            account_repo=SqlAlchemyAccountRepository(db),
+                            config_repo=SqlAlchemyConfigRepository(db),
+                            tts_service=tts_service,
+                            ws_manager=socket_manager,
+                            audit_repo=SqlAlchemyAuditRepository(db),
+                        )
+                        await uc.ingest_deposit(
+                            DepositIngestIn(
+                                account_alias=cfg.email_account_alias or "Caja Principal",
+                                sender_name=item["sender_name"],
+                                amount_cop=item["amount_cop"],
+                                raw_notification=item["raw_notification"],
+                                captured_at=item["captured_at"],
+                                source=DepositSource.EMAIL_IMAP,
+                            ),
+                            client_ip="EMAIL_IMAP",
+                        )
+                    email_runtime_tracker.increment_captured()
+                    logger.info(
+                        "Pago capturado vía correo IMAP: $%s de %s",
+                        item["amount_cop"],
+                        item["sender_name"],
+                    )
+                except DuplicateTransactionError:
+                    email_runtime_tracker.increment_dedup()
+                    logger.info(
+                        "Correo IMAP correlacionado como duplicado (ya capturado por otro canal): $%s",
+                        item["amount_cop"],
+                    )
+                except Exception as exc:
+                    logger.warning("Error registrando pago desde correo IMAP: %s", exc)
+
+            email_runtime_tracker.set_status(
+                "active",
+                f"Monitoreando {cfg.email_username} ({cfg.email_folder}) cada {poll_seconds}s · UID {new_last_uid}",
+            )
+        except Exception as exc:
+            logger.warning("Error en lectura IMAP: %s", exc)
+            email_runtime_tracker.set_status("error", f"Error IMAP: {exc}")
+
+        await asyncio.sleep(poll_seconds)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     loop = asyncio.get_running_loop()
@@ -87,6 +194,7 @@ async def lifespan(_app: FastAPI):
     Path(settings.AUDIO_DIR).mkdir(parents=True, exist_ok=True)
     lan_ip = detect_lan_ip()
     bg_task = asyncio.create_task(_unattended_auto_update_loop())
+    email_task = asyncio.create_task(_email_imap_poll_loop())
     logger.info(
         "NequiPay POS Central v%s iniciado | Local: http://127.0.0.1:%s/pos/ | LAN: http://%s:%s/pos/ (Modo WAL activo)",
         get_installed_version(),
@@ -95,6 +203,7 @@ async def lifespan(_app: FastAPI):
         settings.SERVER_PORT,
     )
     yield
+    email_task.cancel()
     bg_task.cancel()
     logger.info("Deteniendo servidor NequiPay POS...")
 

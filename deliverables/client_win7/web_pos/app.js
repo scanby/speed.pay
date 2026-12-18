@@ -239,6 +239,22 @@
     loadTodayDeposits();
   }
 
+  function formatChannels(item) {
+    var list = item.confirmed_channels && item.confirmed_channels.length
+      ? item.confirmed_channels
+      : (item.source ? [item.source] : []);
+    var labels = [];
+    for (var i = 0; i < list.length; i++) {
+      var c = String(list[i] || "").toUpperCase();
+      if (c === "ANDROID_NOTIFICATION") labels.push("Push");
+      else if (c === "ANDROID_SMS") labels.push("SMS");
+      else if (c === "EMAIL_IMAP") labels.push("Email");
+      else if (c === "MANUAL_TEST") labels.push("Prueba");
+      else if (c) labels.push(c);
+    }
+    return labels.join(" + ");
+  }
+
   function loadTodayDeposits() {
     apiRequest("GET", "/api/deposits/today", null, function (status, data) {
       if (status !== 200 || !data) {
@@ -259,9 +275,11 @@
         var item = data.items[i];
         var tr = document.createElement("tr");
         var timeStr = formatLocalTime(item.captured_at);
+        var channelTxt = formatChannels(item);
+        var aliasDisplay = channelTxt ? item.account_alias + " (" + channelTxt + ")" : item.account_alias;
         tr.innerHTML =
           "<td>" + timeStr + "</td>" +
-          "<td>" + item.account_alias + "</td>" +
+          "<td>" + aliasDisplay + "</td>" +
           "<td>" + item.sender_name + "</td>" +
           '<td class="text-right">' + formatCOP(item.amount_cop) + "</td>";
         tbody.appendChild(tr);
