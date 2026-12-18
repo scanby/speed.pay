@@ -33,7 +33,7 @@ from app.infrastructure.repositories_impl import (
     SqlAlchemyTransactionRepository,
 )
 from app.infrastructure.socketio_manager import socket_manager
-from app.infrastructure.tts_service import WindowsTtsService
+from app.infrastructure.tts_service import HybridSpanishTtsService
 from app.infrastructure.updater_service import (
     UnattendedUpdaterService,
     get_installed_version,
@@ -71,7 +71,7 @@ async def _unattended_auto_update_loop() -> None:
 async def _email_imap_poll_loop() -> None:
     """Monitorea en segundo plano el correo IMAP configurado y envía depósitos al flujo único deduplicado."""
     await asyncio.sleep(5)
-    tts_service = WindowsTtsService()
+    tts_service = HybridSpanishTtsService()
     while True:
         poll_seconds = 15
         try:
