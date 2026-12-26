@@ -6,7 +6,9 @@ from decimal import Decimal
 from typing import List, Optional, Tuple
 
 from app.domain.entities import (
+    PROVIDER_NEQUI,
     AuditLog,
+    DepositNotice,
     DepositTransaction,
     NequiAccount,
     ServerSettings,
@@ -34,6 +36,9 @@ class IUserRepository(ABC):
     def set_active(self, user_id: int, is_active: bool) -> Optional[User]: ...
 
     @abstractmethod
+    def is_last_active_admin(self, user_id: int) -> bool: ...
+
+    @abstractmethod
     def update_password(self, user_id: int, password_hash: str) -> Optional[User]: ...
 
 
@@ -56,10 +61,19 @@ class IAccountRepository(ABC):
 
 class ITransactionRepository(ABC):
     @abstractmethod
-    def exists_by_hash(self, idempotency_hash: str) -> bool: ...
+    def notice_exists(self, notice_hash: str) -> bool:
+        """El aviso ya se recibió, como pago propio o vinculado a otro."""
 
     @abstractmethod
-    def get_by_hash(self, idempotency_hash: str) -> Optional[DepositTransaction]: ...
+    def find_by_reference(
+        self,
+        account_id: int,
+        amount_cop: Decimal,
+        reference_code: str,
+        start_utc: datetime,
+        end_utc: datetime,
+        provider: str = PROVIDER_NEQUI,
+    ) -> Optional[DepositTransaction]: ...
 
     @abstractmethod
     def list_candidates_for_dedup(
@@ -68,16 +82,25 @@ class ITransactionRepository(ABC):
         amount_cop: Decimal,
         start_utc: datetime,
         end_utc: datetime,
+        without_reference: bool = False,
+        provider: str = PROVIDER_NEQUI,
     ) -> List[DepositTransaction]: ...
 
     @abstractmethod
-    def append_confirmed_channel(self, tx_id: int, channel: str) -> Optional[DepositTransaction]: ...
+    def register_deposit(
+        self, tx: DepositTransaction, notice: DepositNotice, audit: AuditLog
+    ) -> DepositTransaction:
+        """Guarda pago, aviso y auditoría juntos, o nada."""
 
     @abstractmethod
-    def create(self, tx: DepositTransaction) -> DepositTransaction: ...
+    def link_notice(self, tx_id: int, notice: DepositNotice, audit: AuditLog) -> None:
+        """Vincula otro aviso a un pago ya guardado, junto con su auditoría."""
 
     @abstractmethod
-    def list_for_date(self, target_date: date) -> List[DepositTransaction]: ...
+    def set_audio_filename(self, tx_id: int, audio_filename: str) -> Optional[DepositTransaction]: ...
+
+    @abstractmethod
+    def list_for_date(self, target_date: date, limit: Optional[int] = None) -> List[DepositTransaction]: ...
 
     @abstractmethod
     def list_by_range(
@@ -105,6 +128,10 @@ class IConfigRepository(ABC):
 
     @abstractmethod
     def save_settings(self, settings: ServerSettings) -> ServerSettings: ...
+
+    @abstractmethod
+    def advance_email_cursor(self, read_with: ServerSettings, new_uid: int, uidvalidity: str) -> bool:
+        """Avanza el cursor solo si el buzón sigue siendo el mismo que se leyó."""
 
 
 class ITtsService(ABC):

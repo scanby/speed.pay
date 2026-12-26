@@ -16,9 +16,15 @@ DEFAULT_CONFIG = {
     "server_port": 8000,
     "kiosk_mode": True,
     "auto_open_browser": True,
+    "start_with_windows": False,
+    "auto_login_kiosk": False,
     "audio_volume": 100,
+    "audio_enabled": True,
     "pos_label": "Caja 1",
-    "github_repo": "tu-usuario/nequipos",
+    # Lo muestra el servidor en Configuración. Sin él, el servidor no envía los avisos.
+    "pos_code": "",
+    # Vacío a propósito: un nombre de ejemplo lo podría registrar cualquiera y servir un .exe
+    "github_repo": "",
     "auto_update_enabled": True,
 }
 
@@ -48,9 +54,13 @@ def save_client_config(cfg):
         "server_port": int(cfg.get("server_port", 8000)),
         "kiosk_mode": bool(cfg.get("kiosk_mode", True)),
         "auto_open_browser": bool(cfg.get("auto_open_browser", True)),
+        "start_with_windows": bool(cfg.get("start_with_windows", False)),
+        "auto_login_kiosk": bool(cfg.get("auto_login_kiosk", False)),
         "audio_volume": max(0, min(100, int(cfg.get("audio_volume", 100)))),
+        "audio_enabled": bool(cfg.get("audio_enabled", True)),
         "pos_label": str(cfg.get("pos_label", "Caja 1")).strip() or "Caja 1",
-        "github_repo": str(cfg.get("github_repo", "tu-usuario/nequipos")).strip() or "tu-usuario/nequipos",
+        "pos_code": str(cfg.get("pos_code", "")).strip().upper(),
+        "github_repo": str(cfg.get("github_repo", "")).strip(),
         "auto_update_enabled": bool(cfg.get("auto_update_enabled", True)),
     }
     with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -76,3 +86,26 @@ def test_server_connection(server_ip, server_port):
         return False, "Servidor respondió HTTP {0}".format(resp.status_code)
     except Exception as exc:
         return False, "Sin respuesta del servidor ({0})".format(exc)
+
+
+def verify_pos_connection(cfg, timeout=3.5):
+    """Verifica conectividad y Código de caja mediante header, nunca query string."""
+    url = build_server_url(cfg).rstrip("/") + "/api/pos/verify"
+    code = str(cfg.get("pos_code", "")).strip()
+    started = time.time()
+    try:
+        response = requests.get(url, headers={"X-Pos-Code": code}, timeout=timeout)
+    except requests.RequestException as exc:
+        return False, "Servidor inalcanzable o error de red: {0}".format(exc)
+    elapsed_ms = int((time.time() - started) * 1000)
+    if response.status_code == 401:
+        return False, "El servidor responde, pero el código de caja no coincide."
+    if response.status_code == 200:
+        version = "?"
+        try:
+            data = response.json()
+            version = data.get("app_version") or data.get("version") or data.get("server_version") or "?"
+        except (ValueError, AttributeError):
+            pass
+        return True, "Conectado y código de caja verificado (v{0} · {1} ms).".format(version, elapsed_ms)
+    return False, "El servidor responde, pero devolvió HTTP {0}.".format(response.status_code)

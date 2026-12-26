@@ -84,13 +84,13 @@ export const DeploymentGuideView: React.FC = () => {
       if (res.ok) {
         setTestResult({
           ok: true,
-          text: `Endpoint /api/health alcanzable (${latency} ms) · Configurado hacia http://${clientIp}:${clientPort}`,
+          text: `Simulación local: la demo respondió (${latency} ms); no alcanzó /api/health en http://${clientIp}:${clientPort}.`,
         });
       } else {
-        setTestResult({ ok: false, text: `Error HTTP ${res.status}` });
+        setTestResult({ ok: false, text: `Simulación local: el endpoint de la demo respondió HTTP ${res.status}; no alcanzó /api/health en http://${clientIp}:${clientPort}.` });
       }
     } catch {
-      setTestResult({ ok: false, text: "Sin respuesta del servidor local." });
+      setTestResult({ ok: false, text: `Simulación local: no respondió el endpoint de la demo y no alcanzó /api/health en http://${clientIp}:${clientPort}.` });
     }
   }
 
@@ -111,6 +111,9 @@ export const DeploymentGuideView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <div role="status" className="sticky top-0 z-20 rounded-md border border-amber-300 bg-amber-50 px-4 py-2 text-sm font-semibold text-amber-900 shadow-sm">
+        DEMOSTRACIÓN — datos simulados, no conectada a tu servidor
+      </div>
       {/* Fila 1: Git Release CI/CD + Simulador Panel de Configuración Win7 */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <section className="bg-white border border-slate-200 rounded-lg p-5 space-y-4">
@@ -259,7 +262,7 @@ export const DeploymentGuideView: React.FC = () => {
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border border-slate-300 hover:bg-slate-50"
               >
                 <Wifi className="w-3.5 h-3.5 text-emerald-600" />
-                <span>Probar Conexión</span>
+                <span>Simular prueba de conexión</span>
               </button>
               <button
                 type="button"

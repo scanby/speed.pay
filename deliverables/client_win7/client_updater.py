@@ -46,7 +46,8 @@ def parse_semver(version_str):
 def check_client_update(github_repo):
     current_ver = get_client_version()
     repo = str(github_repo or "").strip().strip("/")
-    if not repo or "/" not in repo:
+    # Las cajas ya instaladas conservan "tu-usuario/nequipos" en su config.json
+    if not repo or "/" not in repo or repo.lower().startswith("tu-usuario/"):
         return {
             "status": "error",
             "current_version": current_ver,

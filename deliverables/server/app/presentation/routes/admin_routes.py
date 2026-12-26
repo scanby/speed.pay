@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from app.application.dtos import (
     CreateCashierIn,
     DevicesOverviewOut,
+    DisplaySettings,
     EmailConfigOut,
     EmailTestResultOut,
     NequiAccountIn,
@@ -64,6 +65,8 @@ def toggle_user_status(
     client_ip = request.client.host if request and request.client else "unknown"
     try:
         return use_cases.toggle_user(user_id, is_active, admin.username, client_ip)
+    except ForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     except ResourceNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
 
@@ -137,6 +140,17 @@ def update_config(
 ) -> ServerConfigOut:
     client_ip = request.client.host if request.client else "unknown"
     return use_cases.update_server_config(payload, admin.username, client_ip)
+
+
+@router.put("/display-settings", response_model=DisplaySettings)
+def update_display_settings(
+    payload: DisplaySettings,
+    request: Request,
+    admin: User = Depends(require_admin),
+    use_cases: AdminUseCases = Depends(get_admin_use_cases),
+) -> DisplaySettings:
+    client_ip = request.client.host if request.client else "unknown"
+    return use_cases.update_display_settings(payload, admin.username, client_ip)
 
 
 @router.post("/config/rotate-token", response_model=ServerConfigOut)

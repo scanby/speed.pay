@@ -1,29 +1,37 @@
 import asyncio
 import base64
 import csv
+import hmac
 import io
 import json
 import os
+from collections import defaultdict
+from dataclasses import asdict, replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal
-from typing import List, Optional
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Dict, List, Optional, Set
 
 import qrcode
 
 from app.application.dtos import (
+    AccountMetricOut,
     AndroidDeviceOut,
     AuthSessionOut,
     CreateCashierIn,
     DailyDepositsOut,
+    DailyMetricsOut,
     DepositIngestIn,
     DepositOut,
     DevicesOverviewOut,
+    DisplaySettings,
     EmailConfigOut,
     EmailTestResultOut,
+    HourlyMetricOut,
     LoginIn,
     NequiAccountIn,
     NequiAccountOut,
     PosClientOut,
+    ProviderMetricOut,
     QrConfigOut,
     ServerConfigOut,
     SetupAdminIn,
@@ -34,7 +42,10 @@ from app.application.dtos import (
     UserOut,
 )
 from app.domain.entities import (
+    PROVIDER_NEQUI,
     AuditLog,
+    DepositNotice,
+    DepositSource,
     DepositTransaction,
     NequiAccount,
     ServerSettings,
@@ -57,19 +68,26 @@ from app.domain.repositories import (
     IUserRepository,
 )
 from app.domain.services import (
+    build_test_phrase,
     build_tts_phrase,
     compute_idempotency_hash,
+    extract_reference_code,
     find_cross_channel_duplicate,
     monto_a_letras,
     parse_confirmed_channels,
 )
 from app.infrastructure.config import detect_lan_ip, logger, settings
+from app.infrastructure.database import SessionLocal
 from app.infrastructure.device_registry import device_registry
 from app.infrastructure.email_listener import EmailImapService, email_runtime_tracker
+from app.infrastructure.repositories_impl import SqlAlchemyTransactionRepository
 from app.infrastructure.security import (
+    api_token_fingerprint,
     create_access_token,
+    derive_pos_client_code,
     generate_device_api_token,
     hash_password,
+    signed_audio_url,
     verify_password,
 )
 from app.infrastructure.socketio_manager import SocketIOManager
@@ -106,7 +124,7 @@ def _to_local_str(dt: datetime) -> str:
 
 
 def _to_deposit_out(tx: DepositTransaction) -> DepositOut:
-    audio_url = f"/static/audio/{tx.audio_filename}" if tx.audio_filename else None
+    audio_url = signed_audio_url(tx.audio_filename) if tx.audio_filename else None
     channels = parse_confirmed_channels(tx.confirmed_channels, tx.source)
     return DepositOut(
         id=tx.id or 0,
@@ -116,22 +134,157 @@ def _to_deposit_out(tx: DepositTransaction) -> DepositOut:
         sender_name=tx.sender_name,
         amount_cop=f"{tx.amount_cop:.2f}",
         amount_words=tx.amount_words,
-        tts_phrase=f"Pago por el valor de {tx.amount_words}",
+        tts_phrase=build_tts_phrase(tx.amount_cop, tx.provider),
         audio_url=audio_url,
         source=tx.source,
+        provider=tx.provider,
         confirmed_channels=channels,
+        is_test=tx.source == DepositSource.MANUAL_TEST,
         captured_at=_as_utc(tx.captured_at),
         received_at=_as_utc(tx.received_at),
     )
 
 
+_METRIC_CHANNELS = {
+    DepositSource.ANDROID_NOTIFICATION.value: "push",
+    DepositSource.ANDROID_SMS.value: "sms",
+    DepositSource.EMAIL_IMAP.value: "email",
+}
+
+
+def _cop(value: Decimal) -> str:
+    return f"{value.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):.2f}"
+
+
+def _daily_metrics(txs: List[DepositTransaction]) -> DailyMetricsOut:
+    """Resume los pagos de un día. Suma en Decimal: SQLite sumaría en coma flotante."""
+    amounts = [tx.amount_cop for tx in txs]
+    total = sum(amounts, Decimal(0))
+    by_channel = dict.fromkeys(_METRIC_CHANNELS.values(), 0)
+    by_account: Dict[int, List[DepositTransaction]] = defaultdict(list)
+    by_provider: Dict[str, List[Decimal]] = defaultdict(list)
+    by_hour: Dict[int, List[Decimal]] = defaultdict(list)
+    for tx in txs:
+        by_account[tx.account_id].append(tx)
+        by_provider[tx.provider].append(tx.amount_cop)
+        by_hour[_as_utc(tx.captured_at).astimezone().hour].append(tx.amount_cop)
+        for channel in parse_confirmed_channels(tx.confirmed_channels, tx.source):
+            if channel in _METRIC_CHANNELS:
+                by_channel[_METRIC_CHANNELS[channel]] += 1
+
+    accounts = [
+        (max(group, key=lambda tx: tx.captured_at).account_alias, len(group), sum(tx.amount_cop for tx in group))
+        for group in by_account.values()
+    ]
+    accounts.sort(key=lambda row: (-row[2], row[0]))
+    return DailyMetricsOut(
+        sales_total_cop=_cop(total),
+        deposit_count=len(txs),
+        average_ticket_cop=_cop(total / len(txs) if txs else total),
+        max_deposit_cop=_cop(max(amounts, default=Decimal(0))),
+        min_deposit_cop=_cop(min(amounts, default=Decimal(0))),
+        last_deposit_at=max((_as_utc(tx.captured_at) for tx in txs), default=None),
+        by_account=[
+            AccountMetricOut(account_alias=alias, count=count, total_cop=_cop(subtotal))
+            for alias, count, subtotal in accounts
+        ],
+        by_provider=[
+            ProviderMetricOut(provider=provider, count=len(values), total_cop=_cop(sum(values)))
+            for provider, values in sorted(by_provider.items(), key=lambda row: (-sum(row[1]), row[0]))
+        ],
+        by_channel=by_channel,
+        hourly_totals=[
+            HourlyMetricOut(hour=hour, count=len(values), total_cop=_cop(sum(values)))
+            for hour, values in sorted(by_hour.items())
+        ],
+    )
+
+
+# asyncio solo guarda referencias débiles a las tareas: sin esto podrían desaparecer a medias
+_background_tasks: Set[asyncio.Task] = set()
+
+
+async def _deliver_audio(
+    tts: ITtsService, ws: SocketIOManager, dto: DepositOut, audio_key: str, voice: str
+) -> None:
+    """Genera el audio de un aviso ya difundido y lo envía a las cajas."""
+    filename: Optional[str] = None
+    try:
+        filename = await tts.synthesize_deposit_phrase(dto.tts_phrase, audio_key, voice=voice)
+        if filename and dto.id:
+            # La sesión de la petición original ya se cerró
+            with SessionLocal() as db:
+                SqlAlchemyTransactionRepository(db).set_audio_filename(dto.id, filename)
+    except Exception:
+        logger.exception("Falló la voz del aviso (tx=%s).", dto.id)
+
+    payload = {
+        "id": dto.id,
+        "audio_url": signed_audio_url(filename) if filename else None,
+        "tts_phrase": dto.tts_phrase,
+        "tts_enabled": True,
+        "is_test": dto.is_test,
+        "provider": dto.provider,
+    }
+    if not filename:
+        payload["fallback_browser"] = True
+    try:
+        await ws.broadcast_audio_ready(payload)
+    except Exception:
+        logger.exception("No se pudo enviar el audio a las cajas (tx=%s).", dto.id)
+
+
+def _test_audio_key(amount: Decimal) -> str:
+    return f"prueba_{int(amount)}"
+
+
+def _build_test_notice(
+    amount: Decimal, alias: str, sender: str, audio_filename: Optional[str] = None, provider: str = PROVIDER_NEQUI
+) -> DepositOut:
+    """Aviso de prueba para las cajas. Usa id 0 porque no se guarda como pago."""
+    now = datetime.now(timezone.utc)
+    return DepositOut(
+        id=0,
+        idempotency_hash="prueba",
+        account_id=0,
+        account_alias=alias,
+        sender_name=sender,
+        amount_cop=f"{amount:.2f}",
+        amount_words=monto_a_letras(amount),
+        tts_phrase=build_test_phrase(amount),
+        audio_url=signed_audio_url(audio_filename) if audio_filename else None,
+        is_test=True,
+        source=DepositSource.MANUAL_TEST,
+        provider=provider,
+        confirmed_channels=[DepositSource.MANUAL_TEST.value],
+        captured_at=now,
+        received_at=now,
+    )
+
+
+def _csv_text(value: str) -> str:
+    """Evita que Excel ejecute como fórmula un texto recibido de fuera."""
+    return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+
 class AuthUseCases:
-    def __init__(self, user_repo: IUserRepository, audit_repo: IAuditRepository) -> None:
+    def __init__(
+        self,
+        user_repo: IUserRepository,
+        audit_repo: IAuditRepository,
+        config_repo: Optional[IConfigRepository] = None,
+    ) -> None:
         self._users = user_repo
         self._audit = audit_repo
+        self._config = config_repo
 
     def requires_setup(self) -> bool:
         return self._users.count_users() == 0
+
+    def kiosk_autologin_enabled(self) -> bool:
+        if self._config is None:
+            return False
+        return bool(self._config.get_settings().kiosk_autologin_enabled)
 
     def setup_initial_admin(self, payload: SetupAdminIn, client_ip: str) -> AuthSessionOut:
         if self._users.count_users() > 0:
@@ -156,7 +309,7 @@ class AuthUseCases:
                 ip_address=client_ip,
             )
         )
-        token = create_access_token(created.id or 0, created.username, created.role)
+        token = create_access_token(created.id or 0, created.username, created.role, created.token_version)
         return AuthSessionOut(user=_to_user_out(created), token=token)
 
     def login(self, payload: LoginIn, client_ip: str) -> AuthSessionOut:
@@ -172,12 +325,68 @@ class AuthUseCases:
                 id=None,
                 actor_username=user.username,
                 action="USER_LOGIN",
-                details=f"Inicio de sesión rol {user.role.value}.",
+                details=f"Inicio de sesión rol {user.role.value} (recordar={bool(payload.remember_me)}).",
                 ip_address=client_ip,
             )
         )
-        token = create_access_token(user.id or 0, user.username, user.role)
+        ttl = settings.JWT_REMEMBER_DAYS * 24 * 60 if payload.remember_me else None
+        token = create_access_token(
+            user.id or 0,
+            user.username,
+            user.role,
+            user.token_version,
+            expires_minutes=ttl,
+        )
         return AuthSessionOut(user=_to_user_out(user), token=token)
+
+    def kiosk_login(self, pos_code: str, pos_label: Optional[str], client_ip: str) -> AuthSessionOut:
+        if self.requires_setup():
+            raise ForbiddenError("Completa primero la configuración inicial del administrador.")
+        if self._config is None:
+            raise ForbiddenError("El autologin de cajas no está disponible.")
+        cfg = self._config.get_settings()
+        if not cfg.kiosk_autologin_enabled:
+            raise ForbiddenError("El autologin de cajas está desactivado en Configuración.")
+
+        given = (pos_code or "").strip().upper()
+        expected = derive_pos_client_code(cfg.api_token)
+        if not given or not hmac.compare_digest(given.encode("utf-8"), expected.encode("utf-8")):
+            logger.warning("Intento fallido de autologin de caja desde %s", client_ip)
+            raise UnauthorizedError("Código de caja inválido.")
+
+        label = " ".join((pos_label or "Caja POS").strip().split())[:80] or "Caja POS"
+        self._audit.record(
+            AuditLog(
+                id=None,
+                actor_username="caja_kiosco",
+                action="KIOSK_AUTOLOGIN",
+                details=f"Autologin de caja en modo CAJERO ({label}).",
+                ip_address=client_ip,
+            )
+        )
+        token = create_access_token(
+            user_id=0,
+            username="caja_kiosco",
+            role=UserRole.CAJERO,
+            token_version=1,
+            expires_minutes=settings.JWT_REMEMBER_DAYS * 24 * 60,
+            extra_claims={
+                "kiosk": True,
+                "tk_fp": api_token_fingerprint(cfg.api_token),
+                "full_name": label,
+            },
+        )
+        return AuthSessionOut(
+            user=UserOut(
+                id=0,
+                username="caja_kiosco",
+                full_name=label,
+                role=UserRole.CAJERO,
+                is_active=True,
+                created_at=datetime.utcnow(),
+            ),
+            token=token,
+        )
 
 
 class DepositUseCases:
@@ -215,69 +424,58 @@ class DepositUseCases:
         if not account.is_active:
             raise ForbiddenError(f"La cuenta Nequi '{account.alias}' se encuentra inactiva.")
 
-        tx_hash = compute_idempotency_hash(
-            account_id=account.id or 0,
-            sender_name=payload.sender_name,
-            amount_cop=payload.amount_cop,
-            captured_at=payload.captured_at,
-            window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
-        )
+        # Una prueba nunca es un pago: no se guarda como tal ni se compara con pagos reales
+        if payload.source == DepositSource.MANUAL_TEST:
+            return await self._announce_device_test(payload, account, client_ip)
 
-        existing_exact = self._tx.get_by_hash(tx_hash)
-        if existing_exact:
-            if existing_exact.id is not None:
-                channels_now = parse_confirmed_channels(existing_exact.confirmed_channels, existing_exact.source)
-                if payload.source.value not in channels_now:
-                    self._tx.append_confirmed_channel(existing_exact.id, payload.source.value)
-                    self._audit.record(
-                        AuditLog(
-                            id=None,
-                            actor_username="MULTI_CHANNEL_DEDUP",
-                            action="DEPOSIT_CONFIRMED_SECOND_CHANNEL",
-                            details=(
-                                f"Tx={existing_exact.id} Monto={payload.amount_cop} "
-                                f"CanalExtra={payload.source.value}"
-                            ),
-                            ip_address=client_ip,
-                        )
-                    )
-            logger.info("Depósito duplicado bloqueado por idempotencia SHA-256: %s", tx_hash[:16])
-            raise DuplicateTransactionError(tx_hash)
+        # El vigilante de avisos perdidos solo mide la app de Nequi
+        watches_push = payload.provider == PROVIDER_NEQUI
+        if watches_push and payload.source == DepositSource.ANDROID_NOTIFICATION:
+            device_registry.record_push(account.alias)
 
-        # Capa 2: Deduplicación semántica multicanal (Push / SMS / Email) en ventana deslizante
         captured_utc_naive = _to_naive_utc(payload.captured_at)
-        dedup_window = max(settings.IDEMPOTENCY_WINDOW_SECONDS, settings.CROSS_CHANNEL_DEDUP_WINDOW_SECONDS)
-        # Ventana amplia para permitir coincidencia por referencia o cercanía temporal
-        lookup_start = captured_utc_naive - timedelta(seconds=max(dedup_window, 1800))
-        lookup_end = captured_utc_naive + timedelta(seconds=max(dedup_window, 1800))
-        candidates = self._tx.list_candidates_for_dedup(
+        reference = extract_reference_code(payload.raw_notification)
+        notice = DepositNotice(
+            notice_hash=compute_idempotency_hash(
+                account_id=account.id or 0,
+                source=payload.source,
+                sender_name=payload.sender_name,
+                amount_cop=payload.amount_cop,
+                captured_at=captured_utc_naive,
+                raw_notification=payload.raw_notification,
+                provider=payload.provider,
+            ),
             account_id=account.id or 0,
-            amount_cop=payload.amount_cop,
-            start_utc=lookup_start,
-            end_utc=lookup_end,
-        )
-        matched_tx = find_cross_channel_duplicate(
-            candidates,
-            account_id=account.id or 0,
+            source=payload.source,
             sender_name=payload.sender_name,
             amount_cop=payload.amount_cop,
             raw_notification=payload.raw_notification,
-            source=payload.source,
             captured_at=captured_utc_naive,
-            window_seconds=dedup_window,
-            same_channel_window_seconds=settings.IDEMPOTENCY_WINDOW_SECONDS,
+            reference_code=reference,
+            provider=payload.provider,
         )
-        if matched_tx is not None:
-            if matched_tx.id is not None:
-                self._tx.append_confirmed_channel(matched_tx.id, payload.source.value)
+
+        if self._tx.notice_exists(notice.notice_hash):
+            logger.info("Aviso repetido, ya recibido: %s", notice.notice_hash[:16])
+            raise DuplicateTransactionError(notice.notice_hash)
+
+        matched_tx = self._find_payment_of(notice)
+        push_seen = matched_tx is not None and DepositSource.ANDROID_NOTIFICATION.value in parse_confirmed_channels(
+            matched_tx.confirmed_channels, matched_tx.source
+        )
+        if watches_push and payload.source != DepositSource.ANDROID_NOTIFICATION and not push_seen:
+            device_registry.expect_push(account.alias, captured_utc_naive)
+        if matched_tx is not None and matched_tx.id is not None:
             logger.info(
-                "Depósito duplicado multicanal correlacionado con tx=%s (%s -> %s, $%s)",
+                "Aviso vinculado a un pago ya guardado: tx=%s (%s -> %s, $%s)",
                 matched_tx.id,
                 matched_tx.source.value,
                 payload.source.value,
                 payload.amount_cop,
             )
-            self._audit.record(
+            self._tx.link_notice(
+                matched_tx.id,
+                notice,
                 AuditLog(
                     id=None,
                     actor_username="MULTI_CHANNEL_DEDUP",
@@ -287,67 +485,154 @@ class DepositUseCases:
                         f"Base={matched_tx.source.value} Duplicado={payload.source.value}"
                     ),
                     ip_address=client_ip,
-                )
+                ),
             )
             raise DuplicateTransactionError(matched_tx.idempotency_hash)
 
-        amount_words = monto_a_letras(payload.amount_cop)
-        tts_phrase = build_tts_phrase(payload.amount_cop)
-        sys_cfg = self._config.get_settings()
-
-        audio_filename: Optional[str] = None
-        if sys_cfg.tts_enabled:
-            audio_filename = await self._tts.synthesize_deposit_phrase(
-                tts_phrase,
-                tx_hash,
-                voice=sys_cfg.tts_voice,
-            )
-
-        saved = self._tx.create(
+        # Se guarda antes de generar el audio: sin ningún await entre la búsqueda de duplicados y el
+        # guardado, dos canales simultáneos no se registran dos veces, y un fallo de voz no pierde el pago.
+        saved = self._tx.register_deposit(
             DepositTransaction(
                 id=None,
-                idempotency_hash=tx_hash,
+                idempotency_hash=notice.notice_hash,
                 account_id=account.id or 0,
                 account_alias=account.alias,
                 sender_name=payload.sender_name,
                 amount_cop=payload.amount_cop,
-                amount_words=amount_words,
+                amount_words=monto_a_letras(payload.amount_cop),
                 raw_notification=payload.raw_notification,
                 source=payload.source,
-                audio_filename=audio_filename,
+                audio_filename=None,
                 captured_at=captured_utc_naive,
                 received_at=datetime.utcnow(),
                 confirmed_channels=payload.source.value,
-            )
+                provider=payload.provider,
+            ),
+            notice,
+            AuditLog(
+                id=None,
+                actor_username="EMAIL_IMAP" if payload.source == DepositSource.EMAIL_IMAP else "ANDROID_AGENT",
+                action="DEPOSIT_INGESTED",
+                details=(
+                    f"Alias={account.alias} Billetera={payload.provider} Canal={payload.source.value} "
+                    f"Monto={payload.amount_cop} Remitente={payload.sender_name}"
+                ),
+                ip_address=client_ip,
+            ),
         )
 
-        dto = _to_deposit_out(saved)
-        device_registry.record_deposit_activity(
-            account_alias=account.alias,
-            ip_address=client_ip,
-            summary_text=f"Último pago: ${dto.amount_cop} ({dto.sender_name})",
+        # Desde aquí el pago ya está a salvo: ni la voz ni la difusión pueden hacer fallar la respuesta.
+        if payload.source in (DepositSource.ANDROID_NOTIFICATION, DepositSource.ANDROID_SMS):
+            device_registry.record_deposit_activity(
+                account_alias=account.alias,
+                ip_address=client_ip,
+                summary_text=f"Último pago: ${saved.amount_cop:.2f} ({saved.sender_name})",
+            )
+        return await self._announce(_to_deposit_out(saved), notice.notice_hash)
+
+    def _find_payment_of(self, notice: DepositNotice) -> Optional[DepositTransaction]:
+        """Busca un pago ya guardado al que corresponda este aviso."""
+        if notice.reference_code:
+            margin = timedelta(hours=settings.REFERENCE_DEDUP_WINDOW_HOURS)
+            same_reference = self._tx.find_by_reference(
+                notice.account_id,
+                notice.amount_cop,
+                notice.reference_code,
+                notice.captured_at - margin,
+                notice.captured_at + margin,
+                notice.provider,
+            )
+            if same_reference is not None:
+                return same_reference
+
+        window = settings.CROSS_CHANNEL_DEDUP_WINDOW_SECONDS
+        candidates = self._tx.list_candidates_for_dedup(
+            account_id=notice.account_id,
+            amount_cop=notice.amount_cop,
+            start_utc=notice.captured_at - timedelta(seconds=window),
+            end_utc=notice.captured_at + timedelta(seconds=window),
+            # Con referencia propia, un pago que ya tiene otra referencia es otro pago
+            without_reference=notice.reference_code is not None,
+            provider=notice.provider,
         )
-        await self._ws.broadcast_deposit(dto.model_dump(mode="json"))
+        return find_cross_channel_duplicate(
+            candidates,
+            account_id=notice.account_id,
+            sender_name=notice.sender_name,
+            amount_cop=notice.amount_cop,
+            raw_notification=notice.raw_notification,
+            source=notice.source,
+            captured_at=notice.captured_at,
+            window_seconds=window,
+            provider=notice.provider,
+        )
+
+    async def _announce_device_test(
+        self, payload: DepositIngestIn, account: NequiAccount, client_ip: str
+    ) -> DepositOut:
         self._audit.record(
             AuditLog(
                 id=None,
-                actor_username="ANDROID_AGENT",
-                action="DEPOSIT_INGESTED",
-                details=f"Alias={account.alias} Monto={dto.amount_cop} Remitente={dto.sender_name}",
+                actor_username="MANUAL_TEST",
+                action="DEVICE_TEST",
+                details=f"Alias={account.alias} Monto={payload.amount_cop} (prueba, no es un pago)",
                 ip_address=client_ip,
             )
         )
+        dto = _build_test_notice(
+            payload.amount_cop, account.alias, payload.sender_name, provider=payload.provider
+        )
+        return await self._announce(dto, _test_audio_key(payload.amount_cop))
+
+    async def _announce(self, dto: DepositOut, audio_key: str) -> DepositOut:
+        """Avisa a las cajas sin esperar a la voz: si no está en caché, el audio llega después."""
+        sys_cfg = self._config.get_settings()
+        cached_audio = getattr(self._tts, "get_cached_audio", None)
+        filename: Optional[str] = None
+        pending = False
+        if sys_cfg.tts_enabled:
+            try:
+                if cached_audio is None:
+                    filename = await self._tts.synthesize_deposit_phrase(
+                        dto.tts_phrase, audio_key, voice=sys_cfg.tts_voice
+                    )
+                else:
+                    filename = cached_audio(dto.tts_phrase, sys_cfg.tts_voice)
+                    pending = filename is None
+            except Exception:
+                logger.exception("Falló la voz del aviso (tx=%s).", dto.id)
+            if filename and dto.id:
+                self._tx.set_audio_filename(dto.id, filename)
+
+        dto = dto.model_copy(update={
+            "audio_url": signed_audio_url(filename) if filename else None,
+            "tts_enabled": sys_cfg.tts_enabled,
+            "tts_pending": pending,
+        })
+        try:
+            await self._ws.broadcast_deposit(dto.model_dump(mode="json"))
+        except Exception:
+            # Las cajas recargan los movimientos al reconectar
+            logger.exception("No se pudo avisar a las cajas (tx=%s).", dto.id)
+
+        if pending:
+            task = asyncio.create_task(_deliver_audio(self._tts, self._ws, dto, audio_key, sys_cfg.tts_voice))
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
         return dto
 
     def get_today_for_role(self, role: UserRole) -> DailyDepositsOut:
         today = date.today()
-        items = [_to_deposit_out(tx) for tx in self._tx.list_for_date(today)]
-        if role == UserRole.CAJERO:
-            # Cajero (Invitado) consulta únicamente los depósitos del día sin totales consolidados ni históricos
-            return DailyDepositsOut(date=today, count=len(items), total_cop=None, items=items)
+        txs = self._tx.list_for_date(today)
+        items = [_to_deposit_out(tx) for tx in txs]
+        # El cajero solo ve los totales de hoy, y solo si el administrador lo permite; nunca el histórico
+        if role != UserRole.ADMIN and not self._config.get_settings().cashier_can_view_totals:
+            return DailyDepositsOut(date=today, count=len(items), items=items)
 
-        count, total_cop = self._tx.get_daily_summary(today)
-        return DailyDepositsOut(date=today, count=count, total_cop=total_cop, items=items)
+        metrics = _daily_metrics(txs)
+        return DailyDepositsOut(
+            date=today, count=len(items), total_cop=metrics.sales_total_cop, metrics=metrics, items=items
+        )
 
     def get_history(
         self,
@@ -380,6 +665,7 @@ class DepositUseCases:
             "Origen Principal",
             "Canales Confirmados",
             "Hash Idempotencia SHA-256",
+            "Billetera",
         ])
         for tx in rows:
             channels = ",".join(parse_confirmed_channels(tx.confirmed_channels, tx.source))
@@ -387,13 +673,14 @@ class DepositUseCases:
                 tx.id,
                 _to_local_str(tx.captured_at),
                 _to_local_str(tx.received_at),
-                tx.account_alias,
-                tx.sender_name,
+                _csv_text(tx.account_alias),
+                _csv_text(tx.sender_name),
                 f"{tx.amount_cop:.2f}",
                 tx.amount_words,
                 tx.source.value,
                 channels,
                 tx.idempotency_hash,
+                tx.provider,
             ])
         return buffer.getvalue()
 
@@ -446,6 +733,9 @@ class AdminUseCases:
         updated = self._users.update_password(user_id, hash_password(new_password))
         if not updated:
             raise ResourceNotFoundError("Usuario no encontrado.")
+        disconnect = getattr(self._ws, "disconnect_matching", None)
+        if disconnect is not None:
+            disconnect(lambda info: not info.get("kiosk") and info.get("user_id") == user_id)
         self._audit.record(
             AuditLog(
                 id=None,
@@ -460,8 +750,13 @@ class AdminUseCases:
     def get_devices_overview(self) -> DevicesOverviewOut:
         summary = device_registry.summarize_overall()
         devices = summary["devices"]
+        health = {d.device_id: d.nequi_health() for d in devices}
         android_out = [
             AndroidDeviceOut(
+                **asdict(d.telemetry),
+                nequi_health_state=health[d.device_id][0],
+                health_warnings=health[d.device_id][1],
+                nequi_push_degraded=d.is_push_degraded(),
                 device_id=d.device_id,
                 device_model=d.device_model,
                 account_alias=d.account_alias,
@@ -488,15 +783,23 @@ class AdminUseCases:
             overall_text=str(summary["text"]),
             online_count=int(summary["online_count"]),
             listening_count=int(summary["listening_count"]),
+            nequi_health_state=str(summary["nequi_health_state"]),
+            health_warnings=list(summary["health_warnings"]),
             android_devices=android_out,
             active_pos_clients=len(pos_clients),
             pos_clients=pos_clients,
         )
 
     def toggle_user(self, user_id: int, is_active: bool, actor: str, client_ip: str) -> UserOut:
+        if not is_active and self._users.is_last_active_admin(user_id):
+            raise ForbiddenError("Es el único administrador activo: activa o crea otro antes de deshabilitarlo.")
         updated = self._users.set_active(user_id, is_active)
         if not updated:
             raise ResourceNotFoundError("Usuario no encontrado.")
+        if not is_active:
+            disconnect = getattr(self._ws, "disconnect_matching", None)
+            if disconnect is not None:
+                disconnect(lambda info: not info.get("kiosk") and info.get("user_id") == user_id)
         self._audit.record(
             AuditLog(
                 id=None,
@@ -558,10 +861,13 @@ class AdminUseCases:
             lan_ip=detect_lan_ip(),
             server_port=cfg.server_port,
             api_token=cfg.api_token,
+            pos_client_code=derive_pos_client_code(cfg.api_token),
             tts_enabled=cfg.tts_enabled,
             tts_voice=cfg.tts_voice,
             github_repo=cfg.github_repo,
             auto_update_enabled=cfg.auto_update_enabled,
+            cashier_can_view_totals=cfg.cashier_can_view_totals,
+            kiosk_autologin_enabled=cfg.kiosk_autologin_enabled,
             active_pos_clients=self._ws.get_active_client_count(),
             updated_at=cfg.updated_at,
         )
@@ -574,8 +880,8 @@ class AdminUseCases:
             raw_repo = raw_repo[:-4]
 
         saved = self._config.save_settings(
-            ServerSettings(
-                api_token=current.api_token,
+            replace(
+                current,
                 server_port=payload.server_port if payload.server_port is not None else current.server_port,
                 tts_enabled=payload.tts_enabled if payload.tts_enabled is not None else current.tts_enabled,
                 tts_voice=payload.tts_voice.strip() if payload.tts_voice is not None else current.tts_voice,
@@ -585,15 +891,6 @@ class AdminUseCases:
                     if payload.auto_update_enabled is not None
                     else current.auto_update_enabled
                 ),
-                email_enabled=current.email_enabled,
-                email_imap_host=current.email_imap_host,
-                email_imap_port=current.email_imap_port,
-                email_username=current.email_username,
-                email_password=current.email_password,
-                email_account_alias=current.email_account_alias,
-                email_poll_seconds=current.email_poll_seconds,
-                email_folder=current.email_folder,
-                email_last_uid=current.email_last_uid,
             )
         )
         self._audit.record(
@@ -607,27 +904,44 @@ class AdminUseCases:
         )
         return self.get_server_config()
 
-    def rotate_api_token(self, actor: str, client_ip: str) -> ServerConfigOut:
+    def update_display_settings(self, payload: DisplaySettings, actor: str, client_ip: str) -> DisplaySettings:
         current = self._config.get_settings()
-        self._config.save_settings(
-            ServerSettings(
-                api_token=generate_device_api_token(),
-                server_port=current.server_port,
-                tts_enabled=current.tts_enabled,
-                tts_voice=current.tts_voice,
-                github_repo=current.github_repo,
-                auto_update_enabled=current.auto_update_enabled,
-                email_enabled=current.email_enabled,
-                email_imap_host=current.email_imap_host,
-                email_imap_port=current.email_imap_port,
-                email_username=current.email_username,
-                email_password=current.email_password,
-                email_account_alias=current.email_account_alias,
-                email_poll_seconds=current.email_poll_seconds,
-                email_folder=current.email_folder,
-                email_last_uid=current.email_last_uid,
+        kiosk_enabled = (
+            current.kiosk_autologin_enabled
+            if payload.kiosk_autologin_enabled is None
+            else bool(payload.kiosk_autologin_enabled)
+        )
+        saved = self._config.save_settings(
+            replace(
+                current,
+                cashier_can_view_totals=payload.cashier_can_view_totals,
+                kiosk_autologin_enabled=kiosk_enabled,
             )
         )
+        if not saved.kiosk_autologin_enabled:
+            disconnect = getattr(self._ws, "disconnect_matching", None)
+            if disconnect is not None:
+                disconnect(lambda info: info.get("kiosk") is True)
+        self._audit.record(
+            AuditLog(
+                id=None,
+                actor_username=actor,
+                action="UPDATE_DISPLAY_SETTINGS",
+                details=f"CashierTotals={saved.cashier_can_view_totals} KioskAutologin={saved.kiosk_autologin_enabled}",
+                ip_address=client_ip,
+            )
+        )
+        return DisplaySettings(
+            cashier_can_view_totals=saved.cashier_can_view_totals,
+            kiosk_autologin_enabled=saved.kiosk_autologin_enabled,
+        )
+
+    def rotate_api_token(self, actor: str, client_ip: str) -> ServerConfigOut:
+        current = self._config.get_settings()
+        self._config.save_settings(replace(current, api_token=generate_device_api_token()))
+        disconnect = getattr(self._ws, "disconnect_matching", None)
+        if disconnect is not None:
+            disconnect(lambda info: info.get("kiosk") is True or info.get("auth_kind") in ("pos_code", "api_token"))
         self._audit.record(
             AuditLog(
                 id=None,
@@ -723,27 +1037,13 @@ class AdminUseCases:
 
     async def test_sound(self, amount: Decimal) -> dict:
         sys_cfg = self._config.get_settings()
-        phrase = build_tts_phrase(amount)
         audio_file = await self._tts.synthesize_deposit_phrase(
-            phrase,
-            f"test_{int(amount)}",
+            build_test_phrase(amount),
+            _test_audio_key(amount),
             voice=sys_cfg.tts_voice,
         )
-        payload = {
-            "id": 0,
-            "idempotency_hash": "test-sound",
-            "account_id": 0,
-            "account_alias": "PRUEBA DE AUDIO",
-            "sender_name": "Sistema POS",
-            "amount_cop": f"{amount:.2f}",
-            "amount_words": monto_a_letras(amount),
-            "tts_phrase": phrase,
-            "tts_voice": sys_cfg.tts_voice,
-            "audio_url": f"/static/audio/{audio_file}" if audio_file else None,
-            "source": "MANUAL_TEST",
-            "captured_at": datetime.utcnow().isoformat(),
-            "received_at": datetime.utcnow().isoformat(),
-        }
+        payload = _build_test_notice(amount, "PRUEBA DE AUDIO", "Sistema POS", audio_file).model_dump(mode="json")
+        payload["tts_voice"] = sys_cfg.tts_voice
         await self._ws.broadcast_deposit(payload)
         return payload
 
@@ -759,7 +1059,7 @@ class AdminUseCases:
             email_account_alias=cfg.email_account_alias,
             email_poll_seconds=cfg.email_poll_seconds,
             email_folder=cfg.email_folder,
-            email_last_uid=cfg.email_last_uid,
+            email_last_uid=max(0, cfg.email_last_uid),
             runtime_state=str(snap["state"]),
             runtime_message=str(snap["message"]),
             last_checked_at=snap["last_checked_at"],
@@ -783,17 +1083,12 @@ class AdminUseCases:
         new_username = payload.email_username.strip() if payload.email_username is not None else current.email_username
         new_host = payload.email_imap_host.strip() if payload.email_imap_host is not None else current.email_imap_host
         new_folder = payload.email_folder.strip() if payload.email_folder is not None else current.email_folder
-        reset_needed = payload.reset_cursor or new_username != current.email_username or new_folder != current.email_folder
+        reset_needed = payload.reset_cursor or new_host != current.email_imap_host or new_username != current.email_username or new_folder != current.email_folder
         new_enabled = payload.email_enabled if payload.email_enabled is not None else current.email_enabled
 
         saved = self._config.save_settings(
-            ServerSettings(
-                api_token=current.api_token,
-                server_port=current.server_port,
-                tts_enabled=current.tts_enabled,
-                tts_voice=current.tts_voice,
-                github_repo=current.github_repo,
-                auto_update_enabled=current.auto_update_enabled,
+            replace(
+                current,
                 email_enabled=new_enabled,
                 email_imap_host=new_host,
                 email_imap_port=payload.email_imap_port if payload.email_imap_port is not None else current.email_imap_port,

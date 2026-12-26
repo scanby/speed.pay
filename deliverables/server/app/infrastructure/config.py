@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import logging
 import os
+import secrets
 import socket
 import sys
 from collections import deque
@@ -51,17 +52,56 @@ class Settings(BaseSettings):
     DATABASE_URL: str = f"sqlite:///{(RUNTIME_DIR / 'data' / 'nequipos.db').as_posix()}"
     LOG_DIR: str = str(RUNTIME_DIR / "logs")
     AUDIO_DIR: str = str(RUNTIME_DIR / "static" / "audio")
-    JWT_SECRET_KEY: str = "nequipos-dev-secret-change-in-production-64-bytes-minimum"
+    # Vacía: cada instalación genera y guarda su propia clave (ver resolve_jwt_secret).
+    JWT_SECRET_KEY: str = ""
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 720
+    JWT_REMEMBER_DAYS: int = 30
     COOKIE_SECURE: bool = False
-    IDEMPOTENCY_WINDOW_SECONDS: int = 120
     CROSS_CHANNEL_DEDUP_WINDOW_SECONDS: int = 180
+    # Dos avisos con la misma referencia, cuenta y monto son el mismo pago dentro de este margen.
+    REFERENCE_DEDUP_WINDOW_HOURS: int = 24
     TTS_VOICE: str = "es-CO-SalomeNeural"
     TTS_TIMEOUT_SECONDS: float = 6.0
+    # Dominios desde los que Nequi y DaviPlata pueden notificar pagos (separados por coma).
+    NEQUI_EMAIL_DOMAINS: str = "nequi.com.co,nequi.com,davivienda.com,daviplata.com"
+    # Identificador con el que tu proveedor de correo firma Authentication-Results.
+    # Solo hace falta si no usas Gmail.
+    EMAIL_AUTHSERV_ID: str = ""
+
+
+# Claves publicadas en el repositorio: cualquiera puede firmar sesiones con ellas.
+_PUBLIC_JWT_SECRETS = frozenset({
+    "nequipos-dev-secret-change-in-production-64-bytes-minimum",
+    "CHANGE_THIS_TO_A_64_CHAR_RANDOM_HEX_SECRET",
+})
+_MIN_JWT_SECRET_LENGTH = 32
+
+
+def resolve_jwt_secret(configured: str, secret_file: Path) -> str:
+    """Usa la clave configurada si es privada; si no, una aleatoria propia de esta instalación."""
+    candidate = (configured or "").strip()
+    if len(candidate) >= _MIN_JWT_SECRET_LENGTH and candidate not in _PUBLIC_JWT_SECRETS:
+        return candidate
+
+    if secret_file.exists():
+        stored = secret_file.read_text(encoding="utf-8").strip()
+        if len(stored) >= _MIN_JWT_SECRET_LENGTH:
+            return stored
+
+    generated = secrets.token_hex(32)
+    secret_file.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(secret_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(generated)
+    return generated
 
 
 settings = Settings()
+settings.JWT_SECRET_KEY = resolve_jwt_secret(
+    settings.JWT_SECRET_KEY,
+    RUNTIME_DIR / "data" / "jwt_secret.key",
+)
 
 
 class GuiLogBufferHandler(logging.Handler):

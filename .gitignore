@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+__pycache__/
+*.keystore
+*.jks
+deliverables/server/data/
+deliverables/server/static/audio/

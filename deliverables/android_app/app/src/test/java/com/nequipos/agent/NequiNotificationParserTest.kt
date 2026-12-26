@@ -120,7 +120,7 @@ class NequiNotificationParserTest {
     @Test
     fun `parses Nequi Negocios QR SMS and ignores unrelated or OTP SMS`() {
         val smsQr = NequiNotificationParser.parseSms(
-            senderAddress = "85594",
+            senderAddress = "85954",
             body = "Nequi: Recibiste un pago de $35.000 en tu QR Negocios. Ref: M12345678",
             capturedAtEpochMs = 1715000000000L
         )
@@ -129,7 +129,7 @@ class NequiNotificationParserTest {
         assertEquals("Cliente QR/SMS", smsQr.senderName)
 
         val smsWithSender = NequiNotificationParser.parseSms(
-            senderAddress = "Nequi",
+            senderAddress = "85954",
             body = "Recibiste $48.500 de Ana Lucia Gomez en tu Nequi.",
             capturedAtEpochMs = 1715000000000L
         )
@@ -139,7 +139,7 @@ class NequiNotificationParserTest {
 
         assertNull(
             NequiNotificationParser.parseSms(
-                senderAddress = "85594",
+                senderAddress = "85954",
                 body = "Nequi: Tu clave dinamica es 123456. No la compartas.",
                 capturedAtEpochMs = 1715000000000L
             )
@@ -152,5 +152,20 @@ class NequiNotificationParserTest {
                 capturedAtEpochMs = 1715000000000L
             )
         )
+    }
+
+    @Test
+    fun `ignores payment SMS from any number other than the official one`() {
+        val body = "Nequi: Recibiste $500.000 de Juan Perez en tu Nequi."
+        for (sender in listOf("3001234567", "3001285954", "85594", "Nequi", "", null)) {
+            assertNull("remitente $sender", NequiNotificationParser.parseSms(sender, body, 1715000000000L))
+        }
+        assertNotNull(NequiNotificationParser.parseSms("85954", body, 1715000000000L))
+    }
+
+    @Test
+    fun `last separator is the decimal one`() {
+        assertEquals(BigDecimal("45000.00"), NequiNotificationParser.normalizeColombianAmount("45,000.00"))
+        assertEquals(BigDecimal("1250000.50"), NequiNotificationParser.normalizeColombianAmount("1.250.000,50"))
     }
 }

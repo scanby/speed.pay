@@ -34,6 +34,20 @@ export default defineConfig(() => {
       },
     },
     server: {
+      fs: {
+        // Los valores por defecto de Vite, más deliverables/: ahí viven la base de pagos y las
+        // claves si el servidor se ejecuta desde este árbol. El código se publica por /api/deliverables.
+        deny: [
+          '.env',
+          '.env.*',
+          '*.{crt,pem,key,p12,pfx,cer,der,db,db-wal,db-shm,sqlite,keystore,jks}',
+          '.npmrc',
+          '.yarnrc.yml',
+          '**/.git/**',
+          '**/.codegraph/**',
+          '**/deliverables/**',
+        ],
+      },
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

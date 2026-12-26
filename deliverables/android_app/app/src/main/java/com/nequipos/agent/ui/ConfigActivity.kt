@@ -18,7 +18,19 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.appcompat.app.AlertDialog
+import com.google.android.material.dialog.MaterialAlertDialogBuilder
+import com.google.android.material.materialswitch.MaterialSwitch
+import com.google.android.material.snackbar.Snackbar
+import com.nequipos.agent.audio.PhoneVoiceAnnouncer
+import com.nequipos.agent.databinding.ActivityConfigBinding
+import com.nequipos.agent.power.NequiHealthMonitor
+import com.nequipos.agent.power.OemPowerHelper
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.content.ClipData
+import android.content.ClipboardManager
+import com.nequipos.agent.R
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -65,9 +77,16 @@ class ConfigActivity : AppCompatActivity() {
     private lateinit var connectionResultText: TextView
     private lateinit var updateStatusText: TextView
     private lateinit var eventsLogText: TextView
-    private lateinit var autoClearNequiCheck: CheckBox
-    private lateinit var smsCaptureCheck: CheckBox
+    private lateinit var autoClearNequiCheck: MaterialSwitch
+    private lateinit var smsCaptureCheck: MaterialSwitch
 
+    private lateinit var binding: ActivityConfigBinding
+    private val handler = Handler(Looper.getMainLooper())
+    private var pendingCount = 0
+    private var verifiedServer: Boolean? = null
+    private val refreshTask = object : Runnable {
+        override fun run() { if (pinUnlocked) { refreshSystemStatus(); refreshPendingCount() }; handler.postDelayed(this, 5000) }
+    }
     private var pinUnlocked = false
     private var suppressAutoClearEvent = false
     private var suppressSmsToggleEvent = false
@@ -125,9 +144,10 @@ class ConfigActivity : AppCompatActivity() {
             ipInput.setText(json.getString("server_ip"))
             portInput.setText(json.optInt("server_port", 8000).toString())
             tokenInput.setText(json.getString("api_token"))
-            saveCurrentConfig()
-            Toast.makeText(this, "Configuración cargada desde QR", Toast.LENGTH_SHORT).show()
-            testServerConnection()
+            if (saveCurrentConfig()) {
+                Toast.makeText(this, "Configuración cargada desde QR", Toast.LENGTH_SHORT).show()
+                testServerConnection()
+            }
         } catch (e: Exception) {
             Toast.makeText(this, "QR inválido: ${e.message}", Toast.LENGTH_LONG).show()
         }
@@ -139,12 +159,14 @@ class ConfigActivity : AppCompatActivity() {
         requestNotificationPermissionIfNeeded()
         AgentForegroundService.ensureRunning(this)
 
-        buildProgrammaticUi()
+        setupUi()
         promptPinGate()
     }
 
     override fun onResume() {
         super.onResume()
+        handler.removeCallbacks(refreshTask)
+        handler.post(refreshTask)
         if (pinUnlocked) {
             if (isNotificationListenerEnabled()) {
                 NequiNotificationListenerService.requestRebindIfNeeded(this)
@@ -152,6 +174,11 @@ class ConfigActivity : AppCompatActivity() {
             refreshSystemStatus()
             refreshPendingCount()
         }
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(refreshTask)
+        super.onPause()
     }
 
     override fun onDestroy() {
@@ -181,7 +208,7 @@ class ConfigActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
             hint = "PIN de seguridad (4-8 dígitos)"
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Acceso Protegido")
             .setMessage("Ingresa el PIN local para modificar la configuración del servidor POS.")
             .setView(pinField)
@@ -189,7 +216,7 @@ class ConfigActivity : AppCompatActivity() {
             .setPositiveButton("Desbloquear") { _, _ ->
                 if (!store.verifyPin(pinField.text.toString())) {
                     Toast.makeText(this, "PIN incorrecto", Toast.LENGTH_SHORT).show()
-                    finish()
+                    promptPinGate()
                 } else {
                     pinUnlocked = true
                     loadSavedValues()
@@ -203,7 +230,7 @@ class ConfigActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
             hint = "Nuevo PIN (mínimo 4 dígitos)"
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Crear PIN Local")
             .setMessage("Protege la configuración del punto de venta en este teléfono.")
             .setView(pinField)
@@ -222,240 +249,73 @@ class ConfigActivity : AppCompatActivity() {
             .show()
     }
 
-    private fun buildProgrammaticUi() {
-        val scroll = ScrollView(this)
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 64)
+    private fun setupUi() {
+        binding = ActivityConfigBinding.inflate(layoutInflater)
+        setContentView(binding.root)
+        binding.toolbar.subtitle = "Versión ${BuildConfig.VERSION_NAME}"
+        ipInput = binding.ipInput; portInput = binding.portInput; tokenInput = binding.tokenInput
+        aliasInput = binding.aliasInput; repoInput = binding.repoInput
+        queueStatusText = binding.queueStatus; systemStatusText = binding.systemStatus
+        connectionResultText = binding.connectionResult; updateStatusText = binding.updateStatus
+        eventsLogText = binding.eventsLog; autoClearNequiCheck = binding.autoClear; smsCaptureCheck = binding.smsCapture
+        binding.scanQr.setOnClickListener { qrLauncher.launch(ScanOptions().apply { setDesiredBarcodeFormats(ScanOptions.QR_CODE); setPrompt("Escanea el QR del servidor"); setBeepEnabled(true) }) }
+        binding.saveOnly.setOnClickListener { saveCurrentConfig() }
+        binding.saveTest.setOnClickListener { if (saveCurrentConfig()) testServerConnection() }
+        binding.advancedToggle.setOnClickListener { toggle(binding.advancedSection) }
+        binding.logsToggle.setOnClickListener { toggle(binding.logsSection) }
+        binding.copyLogs.setOnClickListener { (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).setPrimaryClip(ClipData.newPlainText("Diagnóstico", eventsLogText.text)); Toast.makeText(this, "Eventos copiados", Toast.LENGTH_SHORT).show() }
+        binding.refreshLogs.setOnClickListener { refreshSystemStatus(); refreshPendingCount() }
+        binding.notificationFix.setOnClickListener { openSettings(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+        binding.restrictedFix.setOnClickListener { showAppSettingsGuide() }
+        binding.agentBatteryFix.setOnClickListener { requestBatteryExemption() }
+        binding.nequiBatteryFix.setOnClickListener { openSettings(NequiHealthMonitor.buildNequiAppSettingsIntent(this)) }
+        binding.daviplataSettings.setOnClickListener { openSettings(NequiHealthMonitor.buildDaviplataAppSettingsIntent(this)) }
+        binding.alarmFix.setOnClickListener { if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) openSettings(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName"))) }
+        binding.openNequi.setOnClickListener { NequiHealthMonitor.buildOpenNequiIntent(this)?.let { openSettings(it) } ?: Toast.makeText(this, "No se puede abrir Nequi", Toast.LENGTH_LONG).show() }
+        binding.keepAwake.isChecked = store.isKeepAwakeWhileChargingEnabled()
+        binding.keepAwake.setOnCheckedChangeListener { _, checked -> store.setKeepAwakeWhileChargingEnabled(checked); AgentForegroundService.refreshPowerLocks(applicationContext) }
+        binding.oemSettings.text = "Ajustes de ${OemPowerHelper.getOemDisplayName()}"
+        binding.oemSettings.setOnClickListener { MaterialAlertDialogBuilder(this).setTitle(binding.oemSettings.text).setMessage(OemPowerHelper.getOemPowerSteps().joinToString("\n\n")).setPositiveButton("Abrir ajustes") { _, _ -> openSettings(OemPowerHelper.buildOemAutostartIntent(this)) }.setNegativeButton("Cerrar", null).show() }
+        autoClearNequiCheck.setOnCheckedChangeListener { _, checked -> if (!suppressAutoClearEvent) { store.setAutoClearNequiEnabled(checked); refreshSystemStatus() } }
+        smsCaptureCheck.setOnCheckedChangeListener { _, checked ->
+            if (!suppressSmsToggleEvent) {
+                if (checked && !hasSmsPermission()) smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
+                else { store.setSmsCaptureEnabled(checked); refreshSystemStatus(); activityScope.launch { AgentForegroundService.dispatchHeartbeatOnce(applicationContext) } }
+            }
         }
+        binding.clearNow.setOnClickListener { val n = NequiNotificationListenerService.clearAllNequiNotificationsNow(applicationContext); Toast.makeText(this, if (n < 0) "El lector no está conectado" else "Notificaciones limpiadas: $n", Toast.LENGTH_SHORT).show(); refreshSystemStatus() }
+        binding.phoneVoice.isChecked = store.isPhoneVoiceEnabled()
+        binding.phoneVoice.setOnCheckedChangeListener { _, checked -> store.setPhoneVoiceEnabled(checked) }
+        binding.testPhoneVoice.setOnClickListener {
+            PhoneVoiceAnnouncer.speakTest(applicationContext) { _, message ->
+                if (!isDestroyed) Snackbar.make(binding.root, message, Snackbar.LENGTH_LONG).setTextMaxLines(4).show()
+            }
+        }
+        binding.sendTest.setOnClickListener { enqueueTestPayment() }
+        binding.syncNow.setOnClickListener { syncQueue(false) }
+        binding.retryRejected.setOnClickListener { syncQueue(true) }
+        binding.checkUpdate.setOnClickListener { checkForAppUpdates() }
+        updateStatusText.text = "Versión instalada: v${BuildConfig.VERSION_NAME} · Sin verificar"
+    }
 
-        val title = TextView(this).apply {
-            text = "NequiPay POS — Agente Android v${BuildConfig.VERSION_NAME}"
-            textSize = 20f
-        }
-        systemStatusText = TextView(this).apply {
-            text = "Verificando permisos del sistema..."
-            setPadding(0, 16, 0, 8)
-        }
-        queueStatusText = TextView(this).apply {
-            text = "Cola offline pendiente: calculando..."
-            setPadding(0, 4, 0, 20)
-        }
-
-        ipInput = EditText(this).apply { hint = "IP Servidor LAN (ej. 192.168.0.5)" }
-        portInput = EditText(this).apply {
-            hint = "Puerto (ej. 8000)"
-            inputType = InputType.TYPE_CLASS_NUMBER
-        }
-        tokenInput = EditText(this).apply { hint = "Token API del Servidor" }
-        aliasInput = EditText(this).apply { hint = "Alias Cuenta Nequi (ej. Caja Principal)" }
-        repoInput = EditText(this).apply { hint = "Repositorio OTA GitHub (ej. scanby/nequipos)" }
-
-        connectionResultText = TextView(this).apply {
-            text = "Estado conexión LAN: sin probar"
-            setPadding(0, 12, 0, 12)
-        }
-
-        updateStatusText = TextView(this).apply {
-            text = "Versión instalada: v${BuildConfig.VERSION_NAME} · Sin verificar"
-            setPadding(0, 8, 0, 12)
-        }
-
-        val btnScanQr = Button(this).apply {
-            text = "Escanear QR del Servidor"
-            setOnClickListener {
-                val options = ScanOptions().apply {
-                    setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                    setPrompt("Escanea el código QR mostrado en el panel Admin")
-                    setBeepEnabled(true)
+    private fun toggle(view: View) { view.visibility = if (view.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+    private fun openSettings(intent: Intent) { try { startActivity(intent) } catch (_: Exception) { Toast.makeText(this, "No se pueden abrir estos ajustes", Toast.LENGTH_LONG).show() } }
+    private fun syncQueue(retryRejected: Boolean) {
+        activityScope.launch {
+            val dao = AppDatabase.getInstance(applicationContext).pendingDepositDao()
+            val before = dao.countPending()
+            val result = if (retryRejected) DepositSyncManager.retryRejectedAndSync(applicationContext) else DepositSyncManager.syncPendingQueue(applicationContext)
+            if (result.needsRetry) SyncDepositsWorker.enqueue(applicationContext)
+            withContext(Dispatchers.Main) {
+                val message = when (result) {
+                    is SyncQueueResult.AllSynced -> if (before == 0 && !retryRejected) "No hay avisos pendientes" else "Avisos enviados"
+                    is SyncQueueResult.SyncedWithRejections -> "Enviados: ${result.syncedCount} · Rechazados: ${result.rejectedCount}. Revisa esos pagos en Nequi / DaviPlata."
+                    is SyncQueueResult.NotConfigured -> "Configura el servidor primero"
+                    is SyncQueueResult.Failed -> "No se pudieron enviar: ${result.detail}"
                 }
-                qrLauncher.launch(options)
+                Toast.makeText(this@ConfigActivity, message, Toast.LENGTH_LONG).show(); refreshPendingCount()
             }
         }
-
-        val btnSave = Button(this).apply {
-            text = "Guardar Configuración"
-            setOnClickListener { saveCurrentConfig() }
-        }
-
-        val btnTestConnection = Button(this).apply {
-            text = "Probar Conexión al Servidor"
-            setOnClickListener {
-                saveCurrentConfig()
-                testServerConnection()
-            }
-        }
-
-        val btnSendTest = Button(this).apply {
-            text = "Enviar pago de prueba ($15.000)"
-            setOnClickListener { enqueueTestPayment() }
-        }
-
-        val btnSyncNow = Button(this).apply {
-            text = "Forzar Sincronización de Cola"
-            setOnClickListener {
-                activityScope.launch {
-                    val res = DepositSyncManager.syncPendingQueue(applicationContext)
-                    if (res !is SyncQueueResult.AllSynced) {
-                        SyncDepositsWorker.enqueue(applicationContext)
-                    }
-                    withContext(Dispatchers.Main) {
-                        val toastMsg = when (res) {
-                            is SyncQueueResult.AllSynced -> "Cola sincronizada con el servidor"
-                            is SyncQueueResult.NotConfigured -> "Configura IP, Puerto y Token primero"
-                            is SyncQueueResult.Failed -> res.detail
-                        }
-                        Toast.makeText(this@ConfigActivity, toastMsg, Toast.LENGTH_SHORT).show()
-                        refreshPendingCount()
-                    }
-                }
-            }
-        }
-
-        val btnNotifPerm = Button(this).apply {
-            text = "1. Habilitar Lectura de Notificaciones"
-            setOnClickListener {
-                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-            }
-        }
-
-        val btnRestrictedHelp = Button(this).apply {
-            text = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                "2. Desbloquear Ajuste Restringido (Android 13+)"
-            } else {
-                "2. Info de App (Inicio Automático y Batería)"
-            }
-            setOnClickListener { showAppSettingsGuide() }
-        }
-
-        val btnBattery = Button(this).apply {
-            text = "3. Permitir Ejecución Sin Restricción de Batería"
-            setOnClickListener { requestBatteryExemption() }
-        }
-
-        val btnNequiBattery = Button(this).apply {
-            text = "4. Quitar Ahorro de Batería a App Nequi"
-            setOnClickListener { showNequiBatteryGuide() }
-        }
-
-        autoClearNequiCheck = CheckBox(this).apply {
-            text = "Auto-limpiar notificaciones Nequi tras capturar (evita límite de 25)"
-            isChecked = store.isAutoClearNequiEnabled()
-            setPadding(0, 12, 0, 8)
-            setOnCheckedChangeListener { _, isChecked ->
-                if (!suppressAutoClearEvent) {
-                    store.setAutoClearNequiEnabled(isChecked)
-                    val msg = if (isChecked) {
-                        "Auto-limpieza de notificaciones Nequi activada"
-                    } else {
-                        "Auto-limpieza desactivada"
-                    }
-                    Toast.makeText(this@ConfigActivity, msg, Toast.LENGTH_SHORT).show()
-                    refreshSystemStatus()
-                }
-            }
-        }
-
-        val btnClearNequiNow = Button(this).apply {
-            text = "Limpiar notificaciones Nequi acumuladas ahora"
-            setOnClickListener {
-                val cleared = NequiNotificationListenerService.clearAllNequiNotificationsNow(applicationContext)
-                val msg = when {
-                    cleared < 0 -> "El lector de notificaciones aún no está enlazado"
-                    cleared == 0 -> "No hay notificaciones Nequi acumuladas en la barra"
-                    else -> "Se limpiaron $cleared notificaciones de Nequi"
-                }
-                Toast.makeText(this@ConfigActivity, msg, Toast.LENGTH_SHORT).show()
-                refreshSystemStatus()
-            }
-        }
-
-        smsCaptureCheck = CheckBox(this).apply {
-            text = "Respaldo por SMS (Nequi Negocios / QR — deduplicado)"
-            isChecked = store.isSmsCaptureEnabled() && hasSmsPermission()
-            setPadding(0, 12, 0, 8)
-            setOnCheckedChangeListener { _, isChecked ->
-                if (suppressSmsToggleEvent) return@setOnCheckedChangeListener
-                if (isChecked) {
-                    if (hasSmsPermission()) {
-                        store.setSmsCaptureEnabled(true)
-                        Toast.makeText(this@ConfigActivity, "Respaldo por SMS activado", Toast.LENGTH_SHORT).show()
-                        refreshSystemStatus()
-                        activityScope.launch {
-                            AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
-                        }
-                    } else {
-                        smsPermLauncher.launch(Manifest.permission.RECEIVE_SMS)
-                    }
-                } else {
-                    store.setSmsCaptureEnabled(false)
-                    Toast.makeText(this@ConfigActivity, "Respaldo por SMS desactivado", Toast.LENGTH_SHORT).show()
-                    refreshSystemStatus()
-                    activityScope.launch {
-                        AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
-                    }
-                }
-            }
-        }
-
-        val btnCheckUpdate = Button(this).apply {
-            text = "Buscar y Actualizar App (APK)"
-            setOnClickListener {
-                saveCurrentConfig()
-                checkForAppUpdates()
-            }
-        }
-
-        val logsTitle = TextView(this).apply {
-            text = "\nDiagnóstico y Últimos Eventos Nequi:"
-            textSize = 15f
-            setPadding(0, 16, 0, 6)
-        }
-        eventsLogText = TextView(this).apply {
-            text = "Cargando eventos..."
-            textSize = 12f
-            setPadding(0, 4, 0, 12)
-        }
-        val btnRefreshLogs = Button(this).apply {
-            text = "Actualizar Estado y Logs"
-            setOnClickListener {
-                if (isNotificationListenerEnabled()) {
-                    NequiNotificationListenerService.requestRebindIfNeeded(this@ConfigActivity)
-                }
-                refreshSystemStatus()
-                refreshPendingCount()
-            }
-        }
-
-        root.addView(title)
-        root.addView(systemStatusText)
-        root.addView(queueStatusText)
-        root.addView(ipInput)
-        root.addView(portInput)
-        root.addView(tokenInput)
-        root.addView(aliasInput)
-        root.addView(repoInput)
-        root.addView(connectionResultText)
-        root.addView(btnScanQr)
-        root.addView(btnSave)
-        root.addView(btnTestConnection)
-        root.addView(btnSendTest)
-        root.addView(btnSyncNow)
-        root.addView(btnNotifPerm)
-        root.addView(btnRestrictedHelp)
-        root.addView(btnBattery)
-        root.addView(btnNequiBattery)
-        root.addView(autoClearNequiCheck)
-        root.addView(btnClearNequiNow)
-        root.addView(smsCaptureCheck)
-        root.addView(updateStatusText)
-        root.addView(btnCheckUpdate)
-        root.addView(logsTitle)
-        root.addView(eventsLogText)
-        root.addView(btnRefreshLogs)
-
-        scroll.addView(root)
-        setContentView(scroll)
     }
 
     private fun loadSavedValues() {
@@ -478,15 +338,20 @@ class ConfigActivity : AppCompatActivity() {
         refreshPendingCount()
     }
 
-    private fun saveCurrentConfig() {
-        val port = portInput.text.toString().toIntOrNull() ?: 8000
+    private fun saveCurrentConfig(): Boolean {
+        val ip = ipInput.text.toString().trim()
+        val port = portInput.text.toString().toIntOrNull()
+        binding.ipInputLayout.error = if (ip.isEmpty()) "Ingresa la IP del servidor" else null
+        binding.portInputLayout.error = if (port == null || port !in 1024..65535) "Puerto válido: 1024–65535" else null
+        if (ip.isEmpty() || port == null || port !in 1024..65535) return false
+        verifiedServer = null
         val alias = aliasInput.text.toString().trim().ifEmpty { "Caja Principal" }
         val repo = repoInput.text.toString().trim().ifEmpty { ServerConfig.DEFAULT_GITHUB_REPO }
         aliasInput.setText(alias)
         repoInput.setText(SecureConfigStore.normalizeRepo(repo).ifEmpty { ServerConfig.DEFAULT_GITHUB_REPO })
 
         val cfg = ServerConfig(
-            serverIp = ipInput.text.toString(),
+            serverIp = ip,
             serverPort = port,
             apiToken = tokenInput.text.toString(),
             accountAlias = alias,
@@ -498,27 +363,23 @@ class ConfigActivity : AppCompatActivity() {
             AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
         }
         Toast.makeText(this, "Configuración guardada", Toast.LENGTH_SHORT).show()
+        refreshSystemStatus()
+        return true
     }
 
     private fun testServerConnection() {
         val cfg = store.getServerConfig()
         connectionResultText.text = "Probando conexión con ${cfg.serverIp}:${cfg.serverPort}..."
         activityScope.launch {
-            val health = PosApiClient().checkHealth(cfg)
-            if (health.ok && health.serverGithubRepo.isNotBlank()) {
-                store.updateGithubRepoIfValid(health.serverGithubRepo)
-            }
-            if (health.ok) {
-                AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
-            }
+            val result = PosApiClient().verifyConnection(cfg)
+            if (result.tokenValid && result.serverGithubRepo.isNotBlank()) store.updateGithubRepoIfValid(result.serverGithubRepo)
+            if (result.tokenValid) AgentForegroundService.dispatchHeartbeatOnce(applicationContext)
             withContext(Dispatchers.Main) {
-                connectionResultText.text = if (health.ok) "OK · ${health.message}" else "Error · ${health.message}"
-                if (health.ok && health.serverGithubRepo.isNotBlank() &&
-                    !health.serverGithubRepo.lowercase().startsWith("tu-usuario/")
-                ) {
-                    repoInput.setText(SecureConfigStore.normalizeRepo(health.serverGithubRepo))
-                }
-                Toast.makeText(this@ConfigActivity, health.message, Toast.LENGTH_SHORT).show()
+                verifiedServer = result.tokenValid
+                connectionResultText.text = when { result.tokenValid -> "Vinculado · ${result.message}"; result.serverReachable -> "Servidor alcanzable · ${result.message}"; else -> result.message }
+                if (result.tokenValid && result.serverGithubRepo.isNotBlank()) repoInput.setText(SecureConfigStore.normalizeRepo(result.serverGithubRepo))
+                refreshSystemStatus()
+                Toast.makeText(this@ConfigActivity, result.message, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -543,13 +404,13 @@ class ConfigActivity : AppCompatActivity() {
         val notesPreview = release.releaseNotes.trim().take(500).ifBlank {
             "Nueva compilación disponible para el agente Android."
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Actualización Disponible: v${release.latestVersion}")
             .setMessage("Versión actual: v${release.currentVersion}\n\n$notesPreview")
             .setPositiveButton("Descargar e Instalar") { _, _ ->
                 if (!packageManager.canRequestPackageInstalls()) {
                     pendingReleaseDownload = release
-                    AlertDialog.Builder(this)
+                    MaterialAlertDialogBuilder(this)
                         .setTitle("Permiso para instalar APK")
                         .setMessage("Activa 'Permitir desde esta fuente' para NequiPay POS y luego regresa automáticamente a instalar la actualización.")
                         .setPositiveButton("Abrir Ajuste") { _, _ ->
@@ -611,11 +472,14 @@ class ConfigActivity : AppCompatActivity() {
     }
 
     private fun enqueueTestPayment() {
-        saveCurrentConfig()
+        if (!saveCurrentConfig()) return
         val cfg = store.getServerConfig()
         if (!cfg.isConfigured) {
             Toast.makeText(this, "Completa IP, Puerto, Token y Alias primero", Toast.LENGTH_LONG).show()
             return
+        }
+        if (store.isPhoneVoiceEnabled()) {
+            PhoneVoiceAnnouncer.announcePayment(applicationContext, "15000.00", isTest = true)
         }
         val nowMs = System.currentTimeMillis()
         val isoNow = DateTimeFormatter.ISO_INSTANT.format(
@@ -624,12 +488,12 @@ class ConfigActivity : AppCompatActivity() {
 
         activityScope.launch {
             val dao = AppDatabase.getInstance(applicationContext).pendingDepositDao()
-            dao.insert(
+            val testId = dao.insert(
                 PendingDepositEntity(
                     accountAlias = cfg.accountAlias,
                     senderName = "Prueba Dispositivo Android",
                     amountCop = "15000.00",
-                    rawNotification = "Recibiste \$15.000 de Prueba Dispositivo Android en tu Nequi",
+                    rawNotification = "Prueba del dispositivo Android por \$15.000 (no es un pago)",
                     capturedAtIso = isoNow,
                     capturedAtEpochMs = nowMs,
                     source = "MANUAL_TEST"
@@ -637,14 +501,17 @@ class ConfigActivity : AppCompatActivity() {
             )
             store.appendDiagnosticEvent("Pago de prueba $15.000 encolado manualmente")
             val res = DepositSyncManager.syncPendingQueue(applicationContext)
-            if (res !is SyncQueueResult.AllSynced) {
+            if (res.needsRetry) {
                 SyncDepositsWorker.enqueue(applicationContext)
             }
+            // Resultado de esta prueba, no del resto de la cola
+            val queuedTest = dao.findById(testId)
             withContext(Dispatchers.Main) {
-                val msg = when (res) {
-                    is SyncQueueResult.AllSynced -> "Pago de prueba enviado al servidor"
-                    is SyncQueueResult.NotConfigured -> "Falta configurar el servidor"
-                    is SyncQueueResult.Failed -> "Encolado offline: ${res.detail}"
+                val msg = when {
+                    queuedTest == null -> "Prueba recibida por el servidor (no cuenta como pago)"
+                    queuedTest.rejectedReason != null -> queuedTest.rejectedReason
+                    res is SyncQueueResult.Failed -> "Prueba en cola: ${res.detail}"
+                    else -> "Prueba en cola: falta configurar el servidor"
                 }
                 Toast.makeText(this@ConfigActivity, msg, Toast.LENGTH_SHORT).show()
                 refreshPendingCount()
@@ -654,43 +521,52 @@ class ConfigActivity : AppCompatActivity() {
 
     private fun refreshPendingCount() {
         activityScope.launch {
-            val count = AppDatabase.getInstance(applicationContext).pendingDepositDao().countPending()
+            val dao = AppDatabase.getInstance(applicationContext).pendingDepositDao()
+            val count = dao.countPending()
+            val rejected = dao.countRejected()
             val syncInfo = store.getLastSyncStatus()
             val events = store.getDiagnosticEvents()
             withContext(Dispatchers.Main) {
-                queueStatusText.text = "Cola offline pendiente: $count transacciones\nÚltima sincronización: $syncInfo"
+                pendingCount = count
+                queueStatusText.text = "Avisos pendientes: $count\nÚltima sincronización: $syncInfo"
+                binding.rejectedCard.visibility = if (rejected > 0) View.VISIBLE else View.GONE
+                binding.rejectedTitle.text = "El servidor rechazó $rejected avisos"
+                binding.rejectedSummary.text = syncInfo
+                refreshSystemStatus()
                 eventsLogText.text = events
             }
         }
     }
 
     private fun refreshSystemStatus() {
-        val notifEnabled = isNotificationListenerEnabled()
-        val listenerBound = NequiNotificationListenerService.isConnected
-        val batteryIgnored = isIgnoringBatteryOptimizations()
-        val notifLabel = when {
-            notifEnabled && listenerBound -> "CONECTADO Y ESCUCHANDO"
-            notifEnabled -> "PERMISO ACTIVO (enlazando servicio...)"
-            else -> "PENDIENTE (habilitar abajo)"
-        }
-        val batLabel = if (batteryIgnored) "EXENTO (24/7 óptimo)" else "RESTRINGIDO (se sugiere liberar)"
-        val activeNequiCount = NequiNotificationListenerService.getActiveNequiNotificationCount()
-        val stackLabel = if (activeNequiCount != null) {
-            "$activeNequiCount / 25 en barra"
-        } else {
-            "Sin enlace activo"
-        }
-        val autoClearLabel = if (store.isAutoClearNequiEnabled()) "ACTIVA" else "INACTIVA"
-        val smsLabel = when {
-            store.isSmsCaptureEnabled() && hasSmsPermission() -> "ACTIVO"
-            store.isSmsCaptureEnabled() -> "FALTA PERMISO SMS"
-            else -> "INACTIVO (opcional)"
-        }
-        systemStatusText.text =
-            "Lectura Nequi: $notifLabel\n" +
-            "Batería agente: $batLabel\n" +
-            "Notifs Nequi: $stackLabel · Auto-limpieza: $autoClearLabel\n" +
-            "Respaldo SMS (Nequi Negocios): $smsLabel"
+        val power = OemPowerHelper.getPowerDiagnostics(this)
+        val nequi = NequiHealthMonitor.inspect(this)
+        val configured = store.getServerConfig().isConfigured
+        val listening = power.listenerEnabled && power.listenerConnected
+        val title = when { !listening -> "No está escuchando"; !configured -> "Falta vincular"; pendingCount > 0 -> "Guardando avisos sin enviar"; verifiedServer != true || nequi.warnings.isNotEmpty() || !power.batteryUnrestricted -> "Atención requerida"; else -> "Escuchando pagos" }
+        binding.heroTitle.text = title
+        val color = when (title) { "Escuchando pagos" -> R.color.status_ok; "No está escuchando", "Falta vincular" -> R.color.status_error; else -> R.color.status_warning }
+        binding.heroTitle.setTextColor(ContextCompat.getColor(this, color))
+        val background = when (color) { R.color.status_ok -> R.color.status_ok_bg; R.color.status_error -> R.color.status_error_bg; else -> R.color.status_warning_bg }
+        binding.heroTitle.setBackgroundColor(ContextCompat.getColor(this, background))
+        systemStatusText.text = nequi.warnings.joinToString("\n").ifEmpty { "Revisa el estado de protección y conexión." }
+        binding.notificationsChip.text = if (listening) "Notificaciones: escuchando" else "Notificaciones: sin enlace"
+        binding.serverChip.text = when { !configured -> "Servidor: sin configurar"; verifiedServer == true -> "Servidor: vinculado"; verifiedServer == false -> "Servidor: verificar"; else -> "Servidor: sin probar" }
+        binding.batteryChip.text = if (power.batteryUnrestricted) "Batería: exenta" else "Batería: restringida"
+        binding.nequiChip.text = when { nequi.forceStopped || nequi.pushSuspectedAsleep || (nequi.installed && !nequi.enabled) -> "Nequi: atención"; !nequi.installed -> "Nequi: no detectado"; else -> "Nequi: habilitado" }
+        binding.notificationStatus.text = if (listening) "✔ Lector de notificaciones conectado" else "✖ Lector de notificaciones sin conexión"
+        binding.restrictedStatus.text = "? Ajuste restringido Android 13+: revisa si Android bloquea el permiso"
+        binding.restrictedStatus.visibility = if (Build.VERSION.SDK_INT >= 33 && !power.listenerEnabled) View.VISIBLE else View.GONE
+        binding.restrictedFix.visibility = binding.restrictedStatus.visibility
+        binding.agentBatteryStatus.text = if (power.batteryUnrestricted) "✔ Batería de NequiPay POS: exenta" else "✖ Batería de NequiPay POS: restringida"
+        binding.nequiBatteryStatus.text = when (nequi.batteryUnrestricted) { true -> "✔ Batería de Nequi: exenta"; false -> "✖ Batería de Nequi: restringida"; null -> "? Batería de Nequi: verificar en Info de Nequi" }
+        binding.daviplataSettings.visibility = if (nequi.daviplataInstalled) View.VISIBLE else View.GONE
+        binding.alarmStatus.text = if (power.exactAlarmAllowed) "✔ Alarmas exactas permitidas" else "✖ Alarmas exactas sin permiso"
+        binding.alarmStatus.visibility = if (Build.VERSION.SDK_INT >= 31) View.VISIBLE else View.GONE
+        binding.alarmFix.visibility = if (Build.VERSION.SDK_INT >= 31 && !power.exactAlarmAllowed) View.VISIBLE else View.GONE
+        binding.openNequi.visibility = if (nequi.forceStopped || nequi.pushSuspectedAsleep) View.VISIBLE else View.GONE
+        binding.heroAction.text = when { !listening -> "Activar notificaciones"; !configured -> "Vincular servidor"; nequi.forceStopped || nequi.pushSuspectedAsleep -> "Abrir Nequi"; !power.batteryUnrestricted -> "Arreglar batería"; pendingCount > 0 -> "Enviar pendientes"; verifiedServer != true -> "Probar conexión"; else -> "Ver protección" }
+        binding.heroAction.setOnClickListener { when { !listening -> openSettings(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)); !configured -> binding.scanQr.performClick(); nequi.forceStopped || nequi.pushSuspectedAsleep -> binding.openNequi.performClick(); !power.batteryUnrestricted -> requestBatteryExemption(); pendingCount > 0 -> syncQueue(false); verifiedServer != true -> testServerConnection(); else -> binding.oemSettings.performClick() } }
         eventsLogText.text = store.getDiagnosticEvents()
     }
 
@@ -714,7 +590,7 @@ class ConfigActivity : AppCompatActivity() {
                 "3. En 'Batería', elige 'Sin restricciones'.\n" +
                 "4. En el botón 1, desactiva y vuelve a activar el permiso de notificaciones si no aparece CONECTADO."
         }
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle(title)
             .setMessage(body)
             .setPositiveButton("Abrir Info de App") { _, _ ->
@@ -768,7 +644,7 @@ class ConfigActivity : AppCompatActivity() {
                 "1. Pulsa 'Abrir Info de Nequi' abajo.\n" +
                 "2. Toca 'Batería' (o 'Uso de batería') y elige 'Sin restricciones'.\n" +
                 "3. Si tu teléfono tiene 'Inicio automático' o 'Datos en segundo plano', déjalos activados para Nequi."
-        AlertDialog.Builder(this)
+        MaterialAlertDialogBuilder(this)
             .setTitle("Mantener Nequi Despierto con Batería")
             .setMessage(body)
             .setPositiveButton("Abrir Info de Nequi") { _, _ ->

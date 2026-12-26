@@ -15,7 +15,18 @@ Al detectar el tag `v*`, GitHub Actions ejecuta en paralelo:
 1. **`NequiPayPOS_Server_Win10_11.exe`** (en `windows-latest` con Python 3.11 + `pytest` + PyInstaller).
 2. **`NequiPayPOS_Client_Win7.exe`** (en `windows-latest` con Python 3.8 x86 + PyInstaller 5.13.2, compatible con Windows 7 SP1 de 32 y 64 bits).
 3. **`NequiPayPOS_Agent_Android.apk`** (en `ubuntu-latest` con JDK 17 + Gradle 8.7 + pruebas unitarias JUnit + firma APK lista para instalar en Android 8.0+).
-   - *Firma persistente opcional:* Configura en GitHub Secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` y `ANDROID_KEY_PASSWORD` para conservar la misma firma entre actualizaciones. Si no existen, el workflow genera automáticamente un keystore PKCS12 válido para que el APK sea instalable de inmediato.
+   - *Firma obligatoria para publicar:* crea la clave una sola vez, guarda una copia segura (si se pierde, nadie podrá actualizar la app) y configúrala en GitHub Secrets:
+
+     ```bash
+     keytool -genkeypair -keystore speedpay.keystore -storetype PKCS12 -alias nequipos_agent \
+       -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=NequiPay POS"
+     base64 -w0 speedpay.keystore | gh secret set ANDROID_KEYSTORE_BASE64
+     gh secret set ANDROID_KEYSTORE_PASSWORD
+     gh secret set ANDROID_KEY_ALIAS --body nequipos_agent
+     ```
+
+     Sin estos secretos, o con un tag que no sea `vX.Y.Z`, la publicación se detiene. Las compilaciones manuales sin tag usan una firma temporal solo para probar.
+   - *Cambio de firma:* las versiones hasta la 0.1.16 tienen firmas desechables. Hay que desinstalar la app una última vez; antes, comprueba que la cola pendiente esté en cero.
 4. Publica los binarios y el archivo `SHA256SUMS.txt` directamente en la sección **Releases** de GitHub.
 
 ---

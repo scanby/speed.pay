@@ -5,11 +5,11 @@ import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
 import android.provider.Telephony
+import com.nequipos.agent.audio.PhoneVoiceAnnouncer
 import com.nequipos.agent.data.local.AppDatabase
 import com.nequipos.agent.data.local.PendingDepositEntity
 import com.nequipos.agent.data.local.SecureConfigStore
 import com.nequipos.agent.data.remote.DepositSyncManager
-import com.nequipos.agent.data.remote.SyncQueueResult
 import com.nequipos.agent.domain.parser.NequiNotificationParser
 import com.nequipos.agent.worker.SyncDepositsWorker
 import kotlinx.coroutines.CoroutineScope
@@ -26,7 +26,7 @@ class NequiSmsReceiver : BroadcastReceiver() {
         if (intent?.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
 
         val appCtx = context.applicationContext
-        val store = SecureConfigStore(appCtx)
+        val store = SecureConfigStore.getInstance(appCtx)
         if (!store.isSmsCaptureEnabled()) return
 
         val messages = try {
@@ -44,10 +44,23 @@ class NequiSmsReceiver : BroadcastReceiver() {
             ?: System.currentTimeMillis()
 
         val parsed = NequiNotificationParser.parseSms(sender, fullBody, capturedMs) ?: return
+        if (store.isPhoneVoiceEnabled()) {
+            PhoneVoiceAnnouncer.announcePayment(
+                appCtx,
+                parsed.amountCop.toPlainString(),
+                channel = PhoneVoiceAnnouncer.CHANNEL_SMS,
+                provider = parsed.provider
+            )
+        }
         val config = store.getServerConfig()
         val isoTimestamp = DateTimeFormatter.ISO_INSTANT.format(
             Instant.ofEpochMilli(parsed.capturedAtEpochMs).atOffset(ZoneOffset.UTC)
         )
+
+        // Por alarma: el receptor no puede esperar 45 s vivo
+        if (parsed.provider == NequiNotificationParser.PROVIDER_NEQUI) {
+            PowerWatchdogReceiver.schedulePushCheck(appCtx, System.currentTimeMillis())
+        }
 
         val pendingResult = goAsync()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -72,18 +85,18 @@ class NequiSmsReceiver : BroadcastReceiver() {
                         rawNotification = parsed.rawNotification,
                         capturedAtIso = isoTimestamp,
                         capturedAtEpochMs = parsed.capturedAtEpochMs,
-                        source = "ANDROID_SMS"
+                        source = "ANDROID_SMS",
+                        provider = parsed.provider
                     )
                 )
+                // Antes del envío directo: si el proceso muere ahora, WorkManager lo termina
+                SyncDepositsWorker.enqueue(appCtx)
                 store.appendDiagnosticEvent(
                     "SMS capturado $${parsed.amountCop.toPlainString()} de ${parsed.senderName}"
                 )
-                val result = DepositSyncManager.syncPendingQueue(appCtx)
-                if (result !is SyncQueueResult.AllSynced) {
-                    SyncDepositsWorker.enqueue(appCtx)
-                }
+                DepositSyncManager.syncPendingQueue(appCtx)
             } catch (e: Exception) {
-                store.appendDiagnosticEvent("Error procesando SMS Nequi: ${e.message ?: "desconocido"}")
+                store.appendDiagnosticEvent("Error procesando SMS ${NequiNotificationParser.providerDisplayName(parsed.provider)}: ${e.message ?: "desconocido"}")
             } finally {
                 try {
                     if (wakeLock?.isHeld == true) {

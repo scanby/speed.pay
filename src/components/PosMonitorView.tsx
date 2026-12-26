@@ -245,7 +245,7 @@ export const PosMonitorView: React.FC = () => {
   );
 
   const todayTotalCop = useMemo(
-    () => todayDeposits.reduce((acc, item) => acc + item.amountCop, 0),
+    () => todayDeposits.filter((item) => item.source !== "MANUAL_TEST").reduce((acc, item) => acc + item.amountCop, 0),
     [todayDeposits]
   );
 
@@ -441,6 +441,9 @@ export const PosMonitorView: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      <div role="status" className="sticky top-0 z-20 rounded-md border border-amber-300 bg-amber-50 px-4 py-2 text-sm font-semibold text-amber-900 shadow-sm">
+        DEMOSTRACIÓN — datos simulados, no conectada a tu servidor
+      </div>
       {/* Barra de Control de Simulación RBAC + Heartbeat LAN */}
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-4">
@@ -575,10 +578,10 @@ export const PosMonitorView: React.FC = () => {
           {/* Columna Principal: Alerta de Voz + KPIs Admin + Tabla del Día */}
           <div className="lg:col-span-8 space-y-6">
             {lastAlert && (
-              <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-5 flex items-center justify-between gap-4">
+              <div className={`${lastAlert.source === "MANUAL_TEST" ? "bg-amber-50 border-amber-300" : "bg-emerald-50 border-emerald-200"} border rounded-lg p-5 flex items-center justify-between gap-4`}>
                 <div>
-                  <div className="text-xs font-semibold text-emerald-800">
-                    Última notificación emitida por voz · {lastAlert.accountAlias}
+                  <div className={`text-xs font-semibold ${lastAlert.source === "MANUAL_TEST" ? "text-amber-800" : "text-emerald-800"}`}>
+                    {lastAlert.source === "MANUAL_TEST" ? "PRUEBA · No es un pago" : "Última notificación emitida por voz"} · {lastAlert.accountAlias}
                   </div>
                   <div className="text-3xl font-bold font-mono tabular-nums text-slate-900 mt-1">
                     {formatCop(lastAlert.amountCop)}
@@ -656,6 +659,7 @@ export const PosMonitorView: React.FC = () => {
                           </td>
                           <td className="py-2.5 px-4 text-slate-800 font-medium whitespace-nowrap">
                             {tx.accountAlias}
+                            {tx.source === "MANUAL_TEST" && <span className="ml-2 inline-flex rounded bg-amber-100 px-2 py-0.5 text-[10px] font-bold text-amber-800">PRUEBA · No es un pago</span>}
                           </td>
                           <td className="py-2.5 px-4 text-slate-700">{tx.senderName}</td>
                           <td className="py-2.5 px-4 text-xs text-slate-500 max-w-xs truncate">

@@ -9,11 +9,16 @@ import threading
 import tkinter as tk
 from tkinter import messagebox
 
+from client_autostart import (
+    get_client_autostart_status,
+    is_windows_platform,
+    set_client_autostart_enabled,
+)
 from client_config import (
     CONFIG_PATH,
     load_client_config,
     save_client_config,
-    test_server_connection,
+    verify_pos_connection,
 )
 from client_updater import (
     apply_unattended_client_update,
@@ -29,8 +34,9 @@ def open_config_dialog(on_save_callback=None):
 
     root = tk.Tk()
     root.title("NequiPay POS — Configuración del Cliente (v{0})".format(installed_ver))
-    root.geometry("490x540")
-    root.resizable(False, False)
+    root.geometry("560x780")
+    root.minsize(520, 680)
+    root.resizable(True, True)
     root.configure(bg="#F8FAFC")
 
     frame = tk.Frame(root, bg="#FFFFFF", bd=1, relief="solid", padx=20, pady=18)
@@ -78,13 +84,26 @@ def open_config_dialog(on_save_callback=None):
         row=4, column=1, sticky="ew", pady=4
     )
 
+    # Código de caja
+    tk.Label(frame, text="Código de caja:", bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold")).grid(
+        row=5, column=0, sticky="w", pady=4
+    )
+    code_var = tk.StringVar(value=current["pos_code"])
+    tk.Entry(frame, textvariable=code_var, width=28, font=("Consolas", 10)).grid(
+        row=5, column=1, sticky="ew", pady=4
+    )
+
+    tk.Label(frame, text="Avanzado", bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 10, "bold")).grid(
+        row=13, column=0, columnspan=2, sticky="w", pady=(12, 2)
+    )
+
     # Repositorio GitHub para actualizaciones
     tk.Label(frame, text="Repositorio GitHub:", bg="#FFFFFF", fg="#0F172A", font=("Segoe UI", 9, "bold")).grid(
-        row=5, column=0, sticky="w", pady=4
+        row=14, column=0, sticky="w", pady=4
     )
     repo_var = tk.StringVar(value=current["github_repo"])
     tk.Entry(frame, textvariable=repo_var, width=28, font=("Consolas", 9)).grid(
-        row=5, column=1, sticky="ew", pady=4
+        row=14, column=1, sticky="ew", pady=4
     )
 
     # Volumen de Audio
@@ -112,15 +131,60 @@ def open_config_dialog(on_save_callback=None):
         font=("Segoe UI", 9),
     ).grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 2))
 
-    auto_open_var = tk.BooleanVar(value=bool(current["auto_open_browser"]))
+    start_win_default = (
+        get_client_autostart_status()[0]
+        if is_windows_platform()
+        else bool(current.get("start_with_windows", False))
+    )
+    start_win_var = tk.BooleanVar(value=start_win_default)
     tk.Checkbutton(
         frame,
-        text="Abrir monitor automáticamente al iniciar Windows",
-        variable=auto_open_var,
+        text="Iniciar automáticamente al encender Windows",
+        variable=start_win_var,
         bg="#FFFFFF",
         fg="#0F172A",
         font=("Segoe UI", 9),
     ).grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
+
+    auto_open_var = tk.BooleanVar(value=bool(current["auto_open_browser"]))
+    tk.Checkbutton(
+        frame,
+        text="Abrir monitor web automáticamente al iniciar el agente",
+        variable=auto_open_var,
+        bg="#FFFFFF",
+        fg="#0F172A",
+        font=("Segoe UI", 9),
+    ).grid(row=9, column=0, columnspan=2, sticky="w", pady=2)
+
+    auto_login_var = tk.BooleanVar(value=bool(current.get("auto_login_kiosk", False)))
+    tk.Checkbutton(
+        frame,
+        text="Iniciar sesión automáticamente en la caja (Autologin)",
+        variable=auto_login_var,
+        bg="#FFFFFF",
+        fg="#0F172A",
+        font=("Segoe UI", 9),
+    ).grid(row=10, column=0, columnspan=2, sticky="w", pady=2)
+
+    tk.Label(
+        frame,
+        text="Usa el Código de caja (rol Cajero). El Administrador debe activar «Permitir autologin de cajas» en el servidor.",
+        bg="#FFFFFF",
+        fg="#64748B",
+        font=("Segoe UI", 7),
+        wraplength=460,
+        justify="left",
+    ).grid(row=11, column=0, columnspan=2, sticky="w", padx=(22, 0), pady=(0, 2))
+
+    audio_var = tk.BooleanVar(value=bool(current.get("audio_enabled", True)))
+    tk.Checkbutton(
+        frame,
+        text="Anunciar pagos en este computador",
+        variable=audio_var,
+        bg="#FFFFFF",
+        fg="#0F172A",
+        font=("Segoe UI", 9),
+    ).grid(row=12, column=0, columnspan=2, sticky="w", pady=2)
 
     auto_update_var = tk.BooleanVar(value=bool(current["auto_update_enabled"]))
     tk.Checkbutton(
@@ -130,7 +194,7 @@ def open_config_dialog(on_save_callback=None):
         bg="#FFFFFF",
         fg="#0F172A",
         font=("Segoe UI", 9),
-    ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(2, 8))
+    ).grid(row=15, column=0, columnspan=2, sticky="w", pady=(2, 8))
 
     status_var = tk.StringVar(value="Listo para probar conexión o buscar actualizaciones.")
     status_label = tk.Label(
@@ -144,7 +208,7 @@ def open_config_dialog(on_save_callback=None):
         padx=8,
         pady=8,
     )
-    status_label.grid(row=10, column=0, columnspan=2, sticky="ew", pady=(4, 10))
+    status_label.grid(row=16, column=0, columnspan=2, sticky="ew", pady=(4, 10))
 
     install_btn = tk.Button(
         frame,
@@ -160,13 +224,27 @@ def open_config_dialog(on_save_callback=None):
     def handle_test():
         try:
             port = int(port_var.get().strip())
+            if port < 1 or port > 65535:
+                raise ValueError()
         except ValueError:
             status_label.config(fg="#B91C1C", bg="#FEF2F2")
-            status_var.set("Puerto inválido. Usa un número entre 1024 y 65535.")
+            status_var.set("Puerto inválido. Usa un número entre 1 y 65535.")
             return
-        ok, msg = test_server_connection(ip_var.get(), port)
-        status_label.config(fg="#15803D" if ok else "#B91C1C", bg="#ECFDF5" if ok else "#FEF2F2")
-        status_var.set(msg)
+        status_label.config(fg="#334155", bg="#F1F5F9")
+        status_var.set("Verificando servidor y código de caja...")
+        cfg = {
+            "server_ip": ip_var.get().strip(),
+            "server_port": port,
+            "pos_code": code_var.get().strip(),
+        }
+
+        def _worker():
+            ok, msg = verify_pos_connection(cfg)
+            def _ui_update():
+                status_label.config(fg="#15803D" if ok else "#B91C1C", bg="#ECFDF5" if ok else "#FEF2F2")
+                status_var.set(msg)
+            root.after(0, _ui_update)
+        threading.Thread(target=_worker, daemon=True).start()
 
     def handle_check_updates():
         status_label.config(fg="#334155", bg="#F1F5F9")
@@ -241,19 +319,27 @@ def open_config_dialog(on_save_callback=None):
                 "server_ip": ip_text,
                 "server_port": port,
                 "pos_label": label_var.get(),
+                "pos_code": code_var.get(),
                 "github_repo": repo_var.get(),
                 "audio_volume": vol_var.get(),
+                "audio_enabled": audio_var.get(),
                 "kiosk_mode": kiosk_var.get(),
                 "auto_open_browser": auto_open_var.get(),
+                "start_with_windows": start_win_var.get(),
+                "auto_login_kiosk": auto_login_var.get(),
                 "auto_update_enabled": auto_update_var.get(),
             }
         )
+        if is_windows_platform():
+            ok_autostart, msg_autostart = set_client_autostart_enabled(bool(start_win_var.get()))
+            if not ok_autostart:
+                messagebox.showwarning("Inicio automático", msg_autostart, parent=root)
         if on_save_callback is not None:
             on_save_callback(saved)
         root.destroy()
 
     btn_row = tk.Frame(frame, bg="#FFFFFF")
-    btn_row.grid(row=11, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+    btn_row.grid(row=17, column=0, columnspan=2, sticky="ew", pady=(0, 6))
 
     tk.Button(
         btn_row,
@@ -288,7 +374,7 @@ def open_config_dialog(on_save_callback=None):
         pady=5,
     ).pack(side="right")
 
-    install_btn.grid(row=12, column=0, columnspan=2, sticky="ew")
+    install_btn.grid(row=18, column=0, columnspan=2, sticky="ew")
 
     frame.columnconfigure(1, weight=1)
     ip_entry.focus_set()

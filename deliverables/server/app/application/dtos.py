@@ -2,15 +2,16 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
-from typing import List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator
 
-from app.domain.entities import DepositSource, UserRole
+from app.domain.entities import PROVIDER_NEQUI, DepositSource, UserRole
 
 
 class SetupStatusOut(BaseModel):
     requires_initial_setup: bool
+    kiosk_autologin_enabled: bool = False
 
 
 class SetupAdminIn(BaseModel):
@@ -22,6 +23,12 @@ class SetupAdminIn(BaseModel):
 class LoginIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
+    remember_me: bool = False
+
+
+class KioskLoginIn(BaseModel):
+    pos_code: Optional[str] = Field(default=None, max_length=64)
+    pos_label: Optional[str] = Field(default=None, max_length=80)
 
 
 class UserOut(BaseModel):
@@ -61,6 +68,16 @@ class DeviceHeartbeatIn(BaseModel):
     last_event_text: str = ""
     sms_capture_enabled: bool = False
     sms_permission_granted: bool = False
+    # Opcionales: las versiones anteriores de la app no los envían
+    nequi_installed: Optional[bool] = None
+    nequi_enabled: Optional[bool] = None
+    nequi_force_stopped: Optional[bool] = None
+    nequi_battery_unrestricted: Optional[bool] = None
+    power_save_mode: Optional[bool] = None
+    data_saver_enabled: Optional[bool] = None
+    is_charging: Optional[bool] = None
+    nequi_push_suspected_asleep: Optional[bool] = None
+    last_nequi_notification_at: Optional[str] = Field(default=None, max_length=40)
 
 
 class AndroidDeviceOut(BaseModel):
@@ -79,6 +96,18 @@ class AndroidDeviceOut(BaseModel):
     last_event_text: str
     sms_capture_enabled: bool = False
     sms_permission_granted: bool = False
+    nequi_health_state: str = "unknown"
+    health_warnings: List[str] = Field(default_factory=list)
+    nequi_push_degraded: bool = False
+    nequi_installed: Optional[bool] = None
+    nequi_enabled: Optional[bool] = None
+    nequi_force_stopped: Optional[bool] = None
+    nequi_battery_unrestricted: Optional[bool] = None
+    power_save_mode: Optional[bool] = None
+    data_saver_enabled: Optional[bool] = None
+    is_charging: Optional[bool] = None
+    nequi_push_suspected_asleep: Optional[bool] = None
+    last_nequi_notification_at: Optional[str] = None
 
 
 class PosClientOut(BaseModel):
@@ -93,6 +122,8 @@ class DevicesOverviewOut(BaseModel):
     overall_text: str
     online_count: int
     listening_count: int
+    nequi_health_state: str
+    health_warnings: List[str]
     android_devices: List[AndroidDeviceOut]
     active_pos_clients: int
     pos_clients: List[PosClientOut]
@@ -120,6 +151,12 @@ class DepositIngestIn(BaseModel):
     raw_notification: str = Field(min_length=1, max_length=1000)
     captured_at: datetime
     source: DepositSource = DepositSource.ANDROID_NOTIFICATION
+    provider: Literal["NEQUI", "DAVIPLATA"] = PROVIDER_NEQUI
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def normalize_provider(cls, value: Any) -> Any:
+        return value.strip().upper() if isinstance(value, str) else value
 
     @field_validator("sender_name")
     @classmethod
@@ -138,15 +175,54 @@ class DepositOut(BaseModel):
     tts_phrase: str
     audio_url: Optional[str]
     source: DepositSource
+    provider: str = PROVIDER_NEQUI
     confirmed_channels: List[str] = Field(default_factory=list)
+    is_test: bool = False
+    tts_enabled: bool = True
+    # El audio aún se está generando y llegará en el evento deposit_audio_ready
+    tts_pending: bool = False
     captured_at: datetime
     received_at: datetime
+
+
+class AccountMetricOut(BaseModel):
+    account_alias: str
+    count: int
+    total_cop: str
+
+
+class HourlyMetricOut(BaseModel):
+    hour: int
+    count: int
+    total_cop: str
+
+
+class ProviderMetricOut(BaseModel):
+    provider: str
+    count: int
+    total_cop: str
+
+
+class DailyMetricsOut(BaseModel):
+    sales_total_cop: str
+    deposit_count: int
+    average_ticket_cop: str
+    max_deposit_cop: str
+    min_deposit_cop: str
+    last_deposit_at: Optional[datetime]
+    by_account: List[AccountMetricOut]
+    by_provider: List[ProviderMetricOut]
+    # Un pago confirmado por varios canales cuenta en cada uno: la suma puede superar deposit_count
+    by_channel: Dict[str, int]
+    # Hora local del servidor, solo horas con movimiento
+    hourly_totals: List[HourlyMetricOut]
 
 
 class DailyDepositsOut(BaseModel):
     date: date
     count: int
     total_cop: Optional[str] = None
+    metrics: Optional[DailyMetricsOut] = None
     items: List[DepositOut]
 
 
@@ -155,10 +231,13 @@ class ServerConfigOut(BaseModel):
     lan_ip: str
     server_port: int
     api_token: str
+    pos_client_code: str
     tts_enabled: bool
     tts_voice: str
     github_repo: str
     auto_update_enabled: bool
+    cashier_can_view_totals: bool
+    kiosk_autologin_enabled: bool = False
     active_pos_clients: int
     updated_at: datetime
 
@@ -169,6 +248,11 @@ class UpdateConfigIn(BaseModel):
     server_port: Optional[int] = Field(default=None, ge=1024, le=65535)
     github_repo: Optional[str] = Field(default=None, min_length=3, max_length=200)
     auto_update_enabled: Optional[bool] = None
+
+
+class DisplaySettings(BaseModel):
+    cashier_can_view_totals: bool
+    kiosk_autologin_enabled: Optional[bool] = None
 
 
 class VoiceOptionOut(BaseModel):

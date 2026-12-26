@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import fields
 from datetime import date, datetime
 from typing import List, Optional
 
@@ -12,13 +13,14 @@ from app.application.dtos import (
     DeviceHeartbeatIn,
 )
 from app.application.use_cases import DepositUseCases
-from app.domain.entities import User
+from app.domain.entities import ServerSettings, User
 from app.domain.exceptions import DuplicateTransactionError, ForbiddenError
-from app.infrastructure.device_registry import device_registry
+from app.infrastructure.device_registry import NequiTelemetry, device_registry
 from app.infrastructure.updater_service import get_installed_version
 from app.presentation.dependencies import (
     get_current_user,
     get_deposit_use_cases,
+    get_server_settings,
     require_admin,
     require_device_token,
 )
@@ -102,6 +104,7 @@ def device_heartbeat(payload: DeviceHeartbeatIn, request: Request) -> dict:
         last_event_text=payload.last_event_text,
         sms_capture_enabled=payload.sms_capture_enabled,
         sms_permission_granted=payload.sms_permission_granted,
+        telemetry=NequiTelemetry(**{f.name: getattr(payload, f.name) for f in fields(NequiTelemetry)}),
     )
     return {
         "status": "ok",
@@ -109,3 +112,9 @@ def device_heartbeat(payload: DeviceHeartbeatIn, request: Request) -> dict:
         "server_version": get_installed_version(),
         "server_time_utc": datetime.utcnow().isoformat() + "Z",
     }
+
+
+@devices_router.get("/verify", dependencies=[Depends(require_device_token)])
+def verify_device_token(cfg: ServerSettings = Depends(get_server_settings)) -> dict:
+    """Comprueba el token del teléfono. /api/health es público y no sirve para eso."""
+    return {"ok": True, "app_version": get_installed_version(), "github_repo": cfg.github_repo}

@@ -22,18 +22,16 @@ def test_monto_a_letras_valores_colombia() -> None:
     assert build_tts_phrase(Decimal("45000")) == "Pago por el valor de cuarenta y cinco mil pesos"
 
 
-def test_idempotency_hash_deterministico_por_ventana() -> None:
-    t1 = datetime(2026, 5, 10, 14, 20, 10)
-    t2 = datetime(2026, 5, 10, 14, 21, 50)
-    t3 = datetime(2026, 5, 10, 14, 25, 0)
-
-    h1 = compute_idempotency_hash(1, "Carlos  Mendoza ", Decimal("45000.00"), t1, 120)
-    h2 = compute_idempotency_hash(1, "carlos mendoza", Decimal("45000"), t2, 120)
-    h3 = compute_idempotency_hash(1, "carlos mendoza", Decimal("45000"), t3, 120)
-
-    assert len(h1) == 64
-    assert h1 == h2
-    assert h1 != h3
+def test_idempotency_hash_identifica_el_aviso_no_el_monto() -> None:
+    t1 = datetime(2026, 5, 10, 14, 20, 10, 123000)
+    raw = "Recibiste $45.000 de Carlos Mendoza"
+    base = compute_idempotency_hash(1, DepositSource.ANDROID_NOTIFICATION, "Carlos  Mendoza ", Decimal("45000.00"), t1, raw)
+    retry = compute_idempotency_hash(1, DepositSource.ANDROID_NOTIFICATION, "carlos mendoza", Decimal("45000"), t1, raw)
+    second_payment = compute_idempotency_hash(
+        1, DepositSource.ANDROID_NOTIFICATION, "carlos mendoza", Decimal("45000"), t1 + timedelta(seconds=5), raw
+    )
+    assert base == retry
+    assert base != second_payment
 
 
 def test_cross_channel_dedup_matches_push_and_sms_generic_sender() -> None:

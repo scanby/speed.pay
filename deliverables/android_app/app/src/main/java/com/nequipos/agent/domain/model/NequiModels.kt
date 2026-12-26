@@ -6,7 +6,9 @@ data class ParsedNequiDeposit(
     val amountCop: BigDecimal,
     val senderName: String,
     val rawNotification: String,
-    val capturedAtEpochMs: Long
+    val capturedAtEpochMs: Long,
+    /** "NEQUI" o "DAVIPLATA". */
+    val provider: String = "NEQUI"
 )
 
 data class ServerConfig(

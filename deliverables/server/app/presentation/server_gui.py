@@ -6,6 +6,7 @@ import os
 import threading
 import tkinter as tk
 import webbrowser
+from dataclasses import replace
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from tkinter import messagebox, scrolledtext, ttk
@@ -43,7 +44,7 @@ from app.infrastructure.repositories_impl import (
     SqlAlchemyTransactionRepository,
     SqlAlchemyUserRepository,
 )
-from app.infrastructure.security import hash_password
+from app.infrastructure.security import derive_pos_client_code, hash_password
 from app.infrastructure.socketio_manager import socket_manager
 from app.infrastructure.updater_service import get_installed_version
 from app.infrastructure.windows_autostart import (
@@ -70,9 +71,13 @@ class ServerControlGui:
 
     def __init__(
         self,
+        server_status: Callable[[], tuple[str, str]],
+        listening_port: int,
         start_minimized: bool = False,
         on_shutdown: Optional[Callable[[], None]] = None,
     ) -> None:
+        self._server_status = server_status
+        self._listening_port = listening_port
         self._start_minimized = start_minimized
         self._on_shutdown = on_shutdown
         self._tray_icon: Any = None
@@ -131,7 +136,7 @@ class ServerControlGui:
 
         self.server_badge = tk.Label(
             badges_col,
-            text="● Servidor activo",
+            text="● Iniciando servidor...",
             font=("Segoe UI", 9, "bold"),
             bg="#ECFDF5",
             fg="#15803D",
@@ -353,6 +358,14 @@ class ServerControlGui:
             pady=2,
             relief="flat",
         ).pack(side="right")
+
+        code_row = tk.Frame(net_card, bg="#FFFFFF")
+        code_row.pack(fill="x", pady=(6, 0))
+        tk.Label(code_row, text="Código de caja:", font=("Segoe UI", 9, "bold"), bg="#FFFFFF", fg="#0F172A").pack(side="left")
+        self.pos_code_var = tk.StringVar(value="")
+        tk.Entry(
+            code_row, textvariable=self.pos_code_var, state="readonly", width=24, font=("Consolas", 9), relief="flat"
+        ).pack(side="left", padx=8)
 
         # Sección Arranque Automático con Windows
         tk.Frame(net_card, bg="#E2E8F0", height=1).pack(fill="x", pady=10)
@@ -901,15 +914,10 @@ class ServerControlGui:
                 repo = SqlAlchemyConfigRepository(db)
                 current = repo.get_settings()
                 pwd_to_store = entered_pwd if entered_pwd != "" else current.email_password
-                reset_cursor = username != current.email_username or folder != current.email_folder
+                reset_cursor = host != current.email_imap_host or username != current.email_username or folder != current.email_folder
                 repo.save_settings(
-                    ServerSettings(
-                        api_token=current.api_token,
-                        server_port=current.server_port,
-                        tts_enabled=current.tts_enabled,
-                        tts_voice=current.tts_voice,
-                        github_repo=current.github_repo,
-                        auto_update_enabled=current.auto_update_enabled,
+                    replace(
+                        current,
                         email_enabled=enabled,
                         email_imap_host=host,
                         email_imap_port=port,
@@ -1115,6 +1123,9 @@ class ServerControlGui:
                 if not target:
                     self.user_feedback_var.set("Usuario no encontrado.")
                     return
+                if target.is_active and user_repo.is_last_active_admin(user_id):
+                    self.user_feedback_var.set("Es el único administrador activo: activa o crea otro primero.")
+                    return
                 updated = user_repo.set_active(user_id, not target.is_active)
                 audit_repo.record(
                     AuditLog(
@@ -1225,7 +1236,7 @@ class ServerControlGui:
                 today = date.today()
                 tx_repo = SqlAlchemyTransactionRepository(db)
                 tx_count, tx_total_str = tx_repo.get_daily_summary(today)
-                today_items = tx_repo.list_for_date(today)[:25]
+                today_items = tx_repo.list_for_date(today, limit=25)
 
             self.lan_ip_var.set(lan_ip)
             self.port_label_var.set(f"Puerto: {cfg.server_port}")
@@ -1236,9 +1247,18 @@ class ServerControlGui:
                 self.all_ips_var.set(f"Adaptador LAN activo: {lan_ip}")
 
             self._raw_api_token = cfg.api_token
+            self.pos_code_var.set(derive_pos_client_code(cfg.api_token))
             self._update_token_label()
             self._render_qr_image(lan_ip, cfg.server_port, cfg.api_token)
-            self.server_badge.config(text=f"● Servidor escuchando ({lan_ip}:{cfg.server_port})")
+            state, detail = self._server_status()
+            if state == "listening":
+                self.server_badge.config(
+                    text=f"● Servidor escuchando ({lan_ip}:{self._listening_port})", bg="#ECFDF5", fg="#15803D"
+                )
+            elif state == "error":
+                self.server_badge.config(text=f"● Servidor DETENIDO: {detail}", bg="#FEF2F2", fg="#B91C1C")
+            else:
+                self.server_badge.config(text="● Iniciando servidor...", bg="#FFFBEB", fg="#B45309")
 
             # Estado en vivo de Android y terminales POS
             summary = device_registry.summarize_overall()
@@ -1289,7 +1309,7 @@ class ServerControlGui:
             )
 
             # Movimientos del día
-            self.today_kpi_var.set(f"Hoy: {tx_count} pagos · Total: {_format_cop(Decimal(tx_total_str))}")
+            self.today_kpi_var.set(f"Hoy: {tx_count} avisos de pago · Total: {_format_cop(Decimal(tx_total_str))}")
             for row_id in self.tx_tree.get_children():
                 self.tx_tree.delete(row_id)
             for tx in today_items:

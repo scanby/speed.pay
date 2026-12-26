@@ -10,7 +10,36 @@ permissions:
   contents: write
 
 jobs:
+  release-preflight:
+    name: Validate Tag & Signing Key
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check release requirements
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          HAS_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' }}
+          REQUIRE_KEYSTORE: ${{ vars.REQUIRE_PERSISTENT_KEYSTORE || 'false' }}
+        run: |
+          # Acepta vX.Y.Z y normaliza tags accidentales con punto tras la v (ej. v.0.1.17)
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v\.?[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::Tag '$GITHUB_REF_NAME' inválido. Usa el formato vX.Y.Z (ej. v0.1.17)."
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" =~ ^v\. ]]; then
+            echo "::warning::Tag '$GITHUB_REF_NAME' tiene un punto después de 'v'. Se normalizará al compilar, pero se recomienda usar vX.Y.Z (ej. v0.1.17)."
+          fi
+          # No bloquea forks/repos originales sin secretos configurados salvo opt-in explícito
+          if [ "$HAS_KEYSTORE" != "true" ]; then
+            if [ "$REQUIRE_KEYSTORE" = "true" ]; then
+              echo "::error::Faltan los secretos ANDROID_KEYSTORE_* y REQUIRE_PERSISTENT_KEYSTORE=true. Ver deliverables/docs/DEPLOYMENT_GUIDE_24_7.md."
+              exit 1
+            fi
+            echo "::warning::Faltan los secretos ANDROID_KEYSTORE_*. El APK se firmará con una clave temporal (para permitir actualizaciones in-place entre versiones, configúralos según deliverables/docs/DEPLOYMENT_GUIDE_24_7.md)."
+          fi
+
   build-server-win10:
+    needs: release-preflight
     name: Build Server EXE (Windows 10/11 · Python 3.11)
     runs-on: windows-latest
     steps:
@@ -20,7 +49,7 @@ jobs:
       - name: Inject Release Version into Server
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+.*)$') { $matches[1] } else { "1.0.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v\.?(\d+\.\d+\.\d+.*)$') { $matches[1] } else { "1.0.0" }
           $outPath = Join-Path (Get-Location) "deliverables\server\VERSION"
           [System.IO.File]::WriteAllText($outPath, $ver, (New-Object System.Text.UTF8Encoding $false))
           Write-Host "Server VERSION set to: $ver"
@@ -88,6 +117,7 @@ jobs:
           path: deliverables/server/dist/NequiPayPOS_Server_Win10_11.exe
 
   build-client-win7:
+    needs: release-preflight
     name: Build Client EXE (Windows 7 SP1 Compatible · Python 3.8)
     runs-on: windows-latest
     steps:
@@ -97,7 +127,7 @@ jobs:
       - name: Inject Release Version into Win7 Client
         shell: pwsh
         run: |
-          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+.*)$') { $matches[1] } else { "1.0.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v\.?(\d+\.\d+\.\d+.*)$') { $matches[1] } else { "1.0.0" }
           $outPath = Join-Path (Get-Location) "deliverables\client_win7\VERSION"
           [System.IO.File]::WriteAllText($outPath, $ver, (New-Object System.Text.UTF8Encoding $false))
           Write-Host "Client Win7 VERSION set to: $ver"
@@ -117,6 +147,13 @@ jobs:
           python -m pip install -r requirements_win7.txt "pyinstaller==5.13.2"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Run client unit tests
+        shell: pwsh
+        working-directory: deliverables/client_win7
+        run: |
+          python -m unittest discover -s tests -t . -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Package NequiPayPOS_Client_Win7.exe
         shell: pwsh
         working-directory: deliverables/client_win7
@@ -128,6 +165,7 @@ jobs:
             "--name", "NequiPayPOS_Client_Win7",
             "--paths", ".",
             "--hidden-import", "tkinter",
+            "--hidden-import", "winreg",
             "--hidden-import", "engineio.async_drivers.threading",
             "--add-data", "VERSION;.",
             "agent_tray.py"
@@ -146,6 +184,7 @@ jobs:
           path: deliverables/client_win7/dist/NequiPayPOS_Client_Win7.exe
 
   build-android-apk:
+    needs: release-preflight
     name: Build Android Agent APK (Kotlin · Min SDK 26)
     runs-on: ubuntu-latest
     steps:
@@ -169,6 +208,7 @@ jobs:
         run: |
           RAW_TAG="${GITHUB_REF_NAME:-1.0.0}"
           CLEAN_VER="${RAW_TAG#v}"
+          CLEAN_VER="${CLEAN_VER#.}"
           if [[ "$CLEAN_VER" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
             MAJOR="${BASH_REMATCH[1]}"
             MINOR="${BASH_REMATCH[2]}"
@@ -205,7 +245,7 @@ jobs:
             printf 'ANDROID_KEY_PASSWORD=%s\n' "${KEY_PASS:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
             echo "Configured and verified repository secret keystore (alias: $KEY_ALIAS_SECRET)."
           else
-            echo "No ANDROID_KEYSTORE_* secrets found. Generating release keystore for installable APK..."
+            echo "::warning::No se encontraron secretos ANDROID_KEYSTORE_*; generando clave temporal para compilar el APK instalable."
             keytool -genkeypair -v \
               -keystore release.keystore \
               -storetype PKCS12 \
@@ -271,9 +311,12 @@ jobs:
       - name: Generate SHA-256 Checksums
         shell: pwsh
         run: |
-          Get-FileHash -Path release_assets\*.exe, release_assets\*.apk -Algorithm SHA256 |
-            Format-Table -AutoSize | Out-String |
-            Set-Content -Path release_assets\SHA256SUMS.txt -Encoding UTF8
+          $lines = foreach ($file in Get-ChildItem release_assets\*.exe, release_assets\*.apk | Sort-Object Name) {
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          $lines | Set-Content -Path release_assets\SHA256SUMS.txt -Encoding UTF8
+          Get-Content release_assets\SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

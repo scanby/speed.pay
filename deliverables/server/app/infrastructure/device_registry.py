@@ -3,7 +3,28 @@ from __future__ import annotations
 import threading
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
+
+
+# Tiempo que se espera la notificación push de un pago que llegó antes por SMS o correo.
+PUSH_GRACE_SECONDS = 60
+# Un aviso más viejo que esto es atraso (correo o cola), no una señal de cómo está Nequi ahora.
+_RECENT_PAYMENT_SECONDS = 300
+
+
+@dataclass(frozen=True)
+class NequiTelemetry:
+    """Lo que el teléfono sabe de la app Nequi. None: no lo informa o no lo puede averiguar."""
+
+    nequi_installed: Optional[bool] = None
+    nequi_enabled: Optional[bool] = None
+    nequi_force_stopped: Optional[bool] = None
+    nequi_battery_unrestricted: Optional[bool] = None
+    power_save_mode: Optional[bool] = None
+    data_saver_enabled: Optional[bool] = None
+    is_charging: Optional[bool] = None
+    nequi_push_suspected_asleep: Optional[bool] = None
+    last_nequi_notification_at: Optional[str] = None
 
 
 @dataclass
@@ -21,6 +42,52 @@ class LinkedAndroidDevice:
     last_event_text: str = ""
     sms_capture_enabled: bool = False
     sms_permission_granted: bool = False
+    telemetry: NequiTelemetry = NequiTelemetry()
+    # Desde cuándo falta la notificación push de un pago visto por otro canal
+    push_missing_since: Optional[datetime] = None
+
+    def is_push_degraded(self, now_utc: Optional[datetime] = None) -> bool:
+        if self.telemetry.nequi_push_suspected_asleep:
+            return True
+        if self.push_missing_since is None:
+            return False
+        elapsed = ((now_utc or datetime.utcnow()) - self.push_missing_since).total_seconds()
+        return elapsed >= PUSH_GRACE_SECONDS
+
+    def nequi_health(
+        self, timeout_seconds: int = 90, now_utc: Optional[datetime] = None
+    ) -> Tuple[str, List[str]]:
+        """Estado de Nequi en el teléfono ("optimal", "warning", "critical", "unknown") y sus avisos."""
+        if not self.is_online(timeout_seconds, now_utc):
+            return "unknown", []
+        t = self.telemetry
+        critical: List[str] = []
+        if t.nequi_installed is False:
+            critical.append("Nequi no está instalado en el teléfono.")
+        elif t.nequi_enabled is False:
+            critical.append("Nequi está deshabilitado en el teléfono: habilítalo en Ajustes > Aplicaciones.")
+        elif t.nequi_force_stopped:
+            critical.append("Nequi está detenido y no recibirá avisos: ábrelo una vez en el teléfono.")
+
+        warnings: List[str] = []
+        if self.is_push_degraded(now_utc):
+            warnings.append(
+                "Llegó un pago por SMS o correo sin la notificación de Nequi: "
+                "puede estar suspendido. Ábrelo en el teléfono."
+            )
+        if t.nequi_battery_unrestricted is False:
+            warnings.append("Nequi tiene restricción de batería: ponlo en «Sin restricciones».")
+        if t.power_save_mode:
+            warnings.append("El teléfono tiene activo el ahorro de batería: los avisos pueden retrasarse.")
+        if t.data_saver_enabled:
+            warnings.append("El teléfono tiene activo el ahorro de datos: los avisos pueden retrasarse.")
+
+        if critical:
+            return "critical", critical + warnings
+        if warnings:
+            return "warning", warnings
+        core = (t.nequi_installed, t.nequi_enabled, t.nequi_force_stopped)
+        return ("unknown" if None in core else "optimal"), []
 
     def seconds_since_seen(self, now_utc: Optional[datetime] = None) -> int:
         ref = now_utc or datetime.utcnow()
@@ -72,6 +139,7 @@ class DevicePresenceRegistry:
         last_event_text: str = "",
         sms_capture_enabled: bool = False,
         sms_permission_granted: bool = False,
+        telemetry: NequiTelemetry = NequiTelemetry(),
     ) -> LinkedAndroidDevice:
         key = (device_id or f"{account_alias}_{ip_address}").strip() or "android_default"
         now = datetime.utcnow()
@@ -92,6 +160,8 @@ class DevicePresenceRegistry:
                 last_event_text=event_note,
                 sms_capture_enabled=bool(sms_capture_enabled),
                 sms_permission_granted=bool(sms_permission_granted),
+                telemetry=telemetry,
+                push_missing_since=existing.push_missing_since if existing else None,
             )
             self._devices[key] = entry
             return entry
@@ -103,35 +173,37 @@ class DevicePresenceRegistry:
         ip_address: str,
         summary_text: str,
     ) -> None:
-        now = datetime.utcnow()
+        """Anota actividad del teléfono ya enlazado. Solo su latido dice si está escuchando."""
         with self._lock:
-            matched_key: Optional[str] = None
-            for k, dev in self._devices.items():
-                if dev.account_alias.lower() == account_alias.strip().lower() or dev.ip_address == ip_address:
-                    matched_key = k
-                    break
-            if matched_key is not None:
-                dev = self._devices[matched_key]
-                dev.last_seen_utc = now
-                dev.ip_address = ip_address
-                dev.listener_enabled = True
-                dev.listener_connected = True
+            by_ip = [d for d in self._devices.values() if d.ip_address == ip_address]
+            alias = account_alias.strip().lower()
+            same_alias = [d for d in by_ip if d.account_alias.lower() == alias]
+            for dev in (same_alias or by_ip)[:1]:
+                dev.last_seen_utc = datetime.utcnow()
                 dev.last_event_text = summary_text
-            else:
-                key = f"auto_{account_alias.strip()}_{ip_address}"
-                self._devices[key] = LinkedAndroidDevice(
-                    device_id=key,
-                    device_model="Agente Android",
-                    account_alias=account_alias.strip() or "Caja Principal",
-                    ip_address=ip_address,
-                    app_version="Legacy",
-                    listener_enabled=True,
-                    listener_connected=True,
-                    battery_unrestricted=True,
-                    pending_queue_count=0,
-                    last_seen_utc=now,
-                    last_event_text=summary_text,
-                )
+
+    def record_push(self, account_alias: str) -> None:
+        """Nequi notificó: funciona en los teléfonos de esa cuenta."""
+        alias = account_alias.strip().lower()
+        with self._lock:
+            for dev in self._devices.values():
+                if dev.account_alias.lower() == alias:
+                    dev.push_missing_since = None
+
+    def expect_push(self, account_alias: str, paid_at_utc: datetime) -> None:
+        """Llegó un pago por SMS o correo sin su push: se espera de los teléfonos que escuchan esa cuenta."""
+        now = datetime.utcnow()
+        if abs((now - paid_at_utc).total_seconds()) > _RECENT_PAYMENT_SECONDS:
+            return
+        alias = account_alias.strip().lower()
+        with self._lock:
+            for dev in self._devices.values():
+                if (
+                    dev.account_alias.lower() == alias
+                    and dev.push_missing_since is None
+                    and dev.is_actively_listening(now_utc=now)
+                ):
+                    dev.push_missing_since = now
 
     def list_devices(self) -> List[LinkedAndroidDevice]:
         with self._lock:
@@ -155,7 +227,13 @@ class DevicePresenceRegistry:
         else:
             state = "unlinked"
             text = "Ninguna App Android enlazada aún (escanea el QR desde el teléfono)"
+        health = [(d.account_alias, *d.nequi_health(timeout_seconds, now)) for d in devices if d.is_online(timeout_seconds, now)]
+        severity = ("optimal", "unknown", "warning", "critical")
         return {
+            "nequi_health_state": max((h[1] for h in health), key=severity.index, default="unknown"),
+            "health_warnings": [
+                f"{alias}: {text}" if len(health) > 1 else text for alias, _, texts in health for text in texts
+            ],
             "state": state,
             "text": text,
             "online_count": online_count,

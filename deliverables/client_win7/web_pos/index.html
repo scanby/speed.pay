@@ -5,220 +5,320 @@
   <meta http-equiv="X-UA-Compatible" content="IE=edge" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NequiPay POS — Monitor de Caja</title>
+  <link rel="icon" type="image/png" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAJklEQVR42mNgAIJbDI3/ycEMlGiGGzJMDcAFRg2gpwEjLSVSmp0BB1WLf7j0iVUAAAAASUVORK5CYII=" />
+  <link rel="stylesheet" href="vendor/bulma.min.css" />
   <link rel="stylesheet" href="styles.css" />
-  <script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">NequiPay POS</div>
-    <div class="network-bar">
-      <span id="heartbeat-dot" class="status-dot status-offline"></span>
-      <span id="heartbeat-label" class="status-text">Conectando al servidor...</span>
+    <div class="topbar-left">
+      <span class="brand">NequiPay POS</span>
+      <span class="network-bar" role="status">
+        <span id="heartbeat-dot" class="status-dot status-pending" aria-hidden="true"></span>
+        <span id="heartbeat-label">Conectando al servidor...</span>
+      </span>
     </div>
-    <div class="user-actions">
+    <div id="topbar-session" class="topbar-right hidden">
+      <label class="sound-label" for="sound-mode">Sonido</label>
+      <span class="select is-small">
+        <select id="sound-mode">
+          <option value="browser">Sonar en esta pantalla</option>
+          <option value="agent">Suena el programa de Windows</option>
+          <option value="mute">⊘ Silencio</option>
+        </select>
+      </span>
+      <button id="btn-local-sound" class="button is-small" type="button">Probar</button>
       <span id="session-user-label" class="muted"></span>
-      <button id="btn-logout" class="btn btn-outline hidden" type="button">Cerrar sesión</button>
+      <button id="btn-logout" class="button is-small" type="button">Salir</button>
     </div>
   </header>
 
   <main id="view-auth" class="auth-wrapper hidden">
-    <section class="panel auth-card">
-      <h1 id="auth-title">Iniciar sesión en Caja POS</h1>
-      <p id="auth-subtitle" class="muted">Ingresa tus credenciales asignadas por el Administrador.</p>
+    <section class="box">
+      <h1 id="auth-title" class="title is-5">Iniciar sesión en Caja POS</h1>
+      <p id="auth-subtitle" class="muted mb-4">Ingresa tus credenciales asignadas por el Administrador.</p>
+      <div id="auth-notice" class="notification is-warning is-light hidden" role="alert"></div>
       <form id="auth-form">
         <div class="field">
-          <label for="auth-username">Usuario</label>
-          <input id="auth-username" type="text" required autocomplete="username" />
+          <label class="label" for="auth-username">Usuario</label>
+          <div class="control"><input id="auth-username" class="input" type="text" required autocomplete="username" /></div>
         </div>
         <div id="field-fullname" class="field hidden">
-          <label for="auth-fullname">Nombre completo</label>
-          <input id="auth-fullname" type="text" />
+          <label class="label" for="auth-fullname">Nombre completo</label>
+          <div class="control"><input id="auth-fullname" class="input" type="text" /></div>
         </div>
         <div class="field">
-          <label for="auth-password">Contraseña</label>
-          <input id="auth-password" type="password" required autocomplete="current-password" />
+          <label class="label" for="auth-password">Contraseña</label>
+          <div class="control"><input id="auth-password" class="input" type="password" required autocomplete="current-password" /></div>
         </div>
-        <div id="auth-error" class="error-box hidden"></div>
-        <button id="auth-submit" class="btn btn-primary full-width" type="submit">Ingresar</button>
+        <div id="field-remember" class="field">
+          <label class="checkbox"><input id="auth-remember" type="checkbox" /> Mantener sesión iniciada en este equipo (30 días)</label>
+        </div>
+        <div id="auth-error" class="notification is-danger is-light hidden" role="alert"></div>
+        <button id="auth-submit" class="button is-primary is-fullwidth" type="submit">Ingresar</button>
       </form>
+      <div id="kiosk-login-box" class="kiosk-login-box hidden">
+        <p class="muted mb-2">¿Este equipo es una caja fija? Entra usando el Código de caja (solo rol Cajero).</p>
+        <form id="kiosk-login-form">
+          <div class="field">
+            <label class="label" for="kiosk-pos-code">Código de caja</label>
+            <div class="control"><input id="kiosk-pos-code" class="input" type="text" autocomplete="off" /></div>
+          </div>
+          <button class="button is-fullwidth" type="submit">Entrar como Caja (sin usuario)</button>
+        </form>
+      </div>
     </section>
   </main>
 
   <main id="view-pos" class="pos-container hidden">
-    <div class="toolbar">
-      <div class="tabs">
-        <button class="tab-btn active" data-tab="monitor" type="button">Monitor en Vivo (Hoy)</button>
-        <button class="tab-btn admin-only hidden" data-tab="history" type="button">Reportes Históricos</button>
-        <button class="tab-btn admin-only hidden" data-tab="admin" type="button">Configuración y QR</button>
-      </div>
-      <div class="audio-controls">
-        <button id="btn-enable-audio" class="btn btn-outline" type="button">Activar Audio Web</button>
-      </div>
+    <div id="offline-strip" class="strip strip-danger hidden" role="alert">
+      <strong>Sin conexión con el servidor.</strong> No confíes en esta pantalla: verifica el pago en la app de tu billetera.
+    </div>
+    <div id="polling-strip" class="strip strip-warning hidden" role="status">Modo reducido: la lista se actualiza cada 5 s, sin voz.</div>
+    <div id="health-strip" class="strip strip-warning hidden" role="status"></div>
+    <button id="audio-blocked-strip" class="strip strip-warning strip-button hidden" type="button">El navegador bloqueó el sonido — tocar para activarlo</button>
+    <div id="missed-strip" class="strip strip-warning hidden" role="status"></div>
+    <div id="load-error-strip" class="strip strip-danger hidden" role="status">No se pudo actualizar la lista de avisos. Puede estar desactualizada.</div>
+
+    <div class="tabs is-boxed">
+      <ul role="tablist">
+        <li class="is-active"><a id="tabbtn-monitor" class="tab-btn" href="#" role="tab" aria-selected="true" aria-controls="tab-monitor" data-tab="monitor">Monitor en vivo (hoy)</a></li>
+        <li class="admin-only"><a id="tabbtn-history" class="tab-btn" href="#" role="tab" aria-selected="false" aria-controls="tab-history" data-tab="history">Histórico</a></li>
+        <li class="admin-only"><a id="tabbtn-admin" class="tab-btn" href="#" role="tab" aria-selected="false" aria-controls="tab-admin" data-tab="admin">Configuración</a></li>
+      </ul>
     </div>
 
-    <section id="tab-monitor" class="tab-section">
-      <div id="live-alert-banner" class="alert-banner hidden">
-        <div class="alert-title">Último pago recibido</div>
-        <div id="live-alert-amount" class="alert-amount">$0</div>
-        <div id="live-alert-meta" class="alert-meta"></div>
+    <section id="tab-monitor" class="tab-section" role="tabpanel" aria-labelledby="tabbtn-monitor">
+      <div id="hero" class="hero-notice hero-idle" role="status" aria-live="polite">
+        <div class="hero-head">
+          <span id="hero-title" class="hero-title">Esperando avisos de Nequi</span>
+          <span id="hero-age" class="hero-age" aria-live="off"></span>
+        </div>
+        <div id="hero-amount" class="hero-amount hidden"></div>
+        <div id="hero-sender" class="hero-sender"></div>
+        <div id="hero-meta" class="hero-meta"></div>
+        <div id="hero-badges" class="tags hero-badges"></div>
+        <div id="hero-note" class="hero-note hidden">Es un aviso de Nequi, no el saldo. En montos altos, confirma en la app de Nequi.</div>
       </div>
 
-      <div id="admin-today-kpi" class="kpi-strip admin-only hidden">
-        <div class="kpi-item">
-          <div class="kpi-label">Depósitos de hoy</div>
-          <div id="kpi-today-count" class="kpi-value">0</div>
-        </div>
-        <div class="kpi-item">
-          <div class="kpi-label">Total recaudado hoy</div>
-          <div id="kpi-today-total" class="kpi-value">$0</div>
-        </div>
-      </div>
-
-      <div class="panel">
+      <div id="day-summary" class="box hidden">
         <div class="panel-header">
-          <h2>Movimientos del día</h2>
+          <h2 class="title is-6">Ventas y Resumen del Día</h2>
+          <button id="btn-toggle-summary" class="button is-small" type="button" aria-controls="day-summary-body" aria-expanded="true">Ocultar resumen</button>
+        </div>
+        <div id="day-summary-body">
+          <div id="day-summary-kpis"></div>
+          <p id="day-summary-empty" class="muted hidden">Todavía no hay pagos hoy. Las métricas aparecerán con el primer pago.</p>
+          <button id="btn-toggle-metrics" class="button is-small" type="button" aria-controls="day-summary-details" aria-expanded="false">Ver más métricas</button>
+          <div id="day-summary-details" class="summary-details hidden"></div>
+        </div>
+      </div>
+
+      <div class="box">
+        <div class="panel-header">
+          <h2 class="title is-6">Avisos de hoy</h2>
           <span id="today-date-label" class="muted"></span>
         </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Hora</th>
-              <th>Cuenta Nequi</th>
-              <th>Remitente</th>
-              <th class="text-right">Monto COP</th>
-            </tr>
-          </thead>
-          <tbody id="today-tbody">
-            <tr><td colspan="4" class="empty-cell">Esperando depósitos de Nequi...</td></tr>
-          </tbody>
-        </table>
+        <p class="muted">Avisos recibidos de Nequi y DaviPlata. No consultan el saldo: confirma los montos altos en la app de la billetera.</p>
+        <div class="table-container">
+          <table class="table is-fullwidth is-hoverable">
+            <thead>
+              <tr>
+                <th>Hora</th>
+                <th class="has-text-right">Monto COP</th>
+                <th>Remitente</th>
+                <th>Billetera / Cuenta</th>
+                <th>Canal</th>
+              </tr>
+            </thead>
+            <tbody id="today-tbody">
+              <tr><td colspan="5" class="empty-cell">Cargando avisos...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <section id="tab-history" class="tab-section hidden admin-only">
-      <div class="panel">
-        <div class="panel-header">
-          <h2>Auditoría histórica</h2>
-          <div class="filter-row">
-            <input id="filter-start" type="date" />
-            <input id="filter-end" type="date" />
-            <button id="btn-search-history" class="btn btn-primary" type="button">Consultar</button>
-            <button id="btn-export-csv" class="btn btn-outline" type="button">Exportar CSV / Excel</button>
+    <section id="tab-history" class="tab-section hidden" role="tabpanel" aria-labelledby="tabbtn-history">
+      <div class="box">
+        <h2 class="title is-6">Auditoría histórica</h2>
+        <div class="filter-row">
+          <div class="filter-item">
+            <label class="label" for="filter-start">Desde</label>
+            <input id="filter-start" class="input" type="date" />
+          </div>
+          <div class="filter-item">
+            <label class="label" for="filter-end">Hasta</label>
+            <input id="filter-end" class="input" type="date" />
+          </div>
+          <div class="filter-item">
+            <button id="btn-search-history" class="button is-primary" type="button">Consultar</button>
+          </div>
+          <div class="filter-item">
+            <button id="btn-export-csv" class="button" type="button">Exportar CSV / Excel</button>
           </div>
         </div>
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Fecha y Hora</th>
-              <th>Cuenta Nequi</th>
-              <th>Remitente</th>
-              <th>Hash SHA-256</th>
-              <th class="text-right">Monto COP</th>
-            </tr>
-          </thead>
-          <tbody id="history-tbody"></tbody>
-        </table>
+        <p id="history-feedback" class="feedback" role="status"></p>
+        <div class="table-container">
+          <table class="table is-fullwidth is-hoverable">
+            <thead>
+              <tr>
+                <th>Fecha y Hora</th>
+                <th>Billetera / Cuenta</th>
+                <th>Remitente</th>
+                <th>Referencia interna</th>
+                <th class="has-text-right">Monto COP</th>
+              </tr>
+            </thead>
+            <tbody id="history-tbody"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <section id="tab-admin" class="tab-section hidden admin-only">
-      <div class="admin-grid">
-        <div class="panel">
-          <h2>Vinculación QR para Android</h2>
-          <p class="muted">Escanea este código desde la App Android para configurar IP, Puerto y Token.</p>
-          <div class="qr-box">
-            <img id="qr-image" alt="Código QR de configuración" />
-          </div>
-          <div class="config-meta">
-            <div>IP Local: <strong id="cfg-ip"></strong></div>
-            <div>Puerto: <strong id="cfg-port"></strong></div>
-            <div>Token API: <code id="cfg-token"></code></div>
-          </div>
-          <div class="btn-row">
-            <button id="btn-rotate-token" class="btn btn-outline" type="button">Rotar Token</button>
-            <button id="btn-test-sound" class="btn btn-primary" type="button">Probar Sonido ($50.000)</button>
-          </div>
-
-          <hr style="margin:20px 0;border:none;border-top:1px solid #e2e8f0;" />
-          <h2>Voz de Notificación (Español)</h2>
-          <p class="muted">Selecciona el acento y tipo de voz para anunciar los pagos recibidos.</p>
-          <div class="field" style="margin-top:10px;">
-            <label for="cfg-tts-voice">Voz TTS del Servidor</label>
-            <select id="cfg-tts-voice" style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
-              <option value="es-CO-SalomeNeural">Salomé — Español (Colombia · Femenina)</option>
-              <option value="gtts-es-co">Voz Colombia Estándar — Español (Colombia · Femenina)</option>
-              <option value="es-CO-GonzaloNeural">Gonzalo — Español (Colombia · Masculina)</option>
-              <option value="es-MX-DaliaNeural">Dalia — Español (México · Femenina)</option>
-              <option value="es-ES-ElviraNeural">Elvira — Español (España · Femenina)</option>
-              <option value="es-AR-ElenaNeural">Elena — Español (Argentina · Femenina)</option>
-              <option value="es-VE-PaolaNeural">Paola — Español (Venezuela · Femenina)</option>
-            </select>
-          </div>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:8px 0;">
-            <input id="cfg-tts-enabled" type="checkbox" checked />
-            <span>Activar anuncio de voz automático</span>
-          </label>
-          <div id="voice-status-msg" class="muted" style="margin:6px 0;"></div>
-          <div class="btn-row">
-            <button id="btn-save-voice" class="btn btn-primary" type="button">Guardar Voz</button>
+    <section id="tab-admin" class="tab-section hidden" role="tabpanel" aria-labelledby="tabbtn-admin">
+      <div class="columns is-desktop">
+        <div class="column">
+          <div class="box">
+            <h2 class="title is-6">Vincular teléfono</h2>
+            <p class="muted">Escanea este código desde la App Android para configurar IP, Puerto y Token.</p>
+            <div class="qr-box">
+              <img id="qr-image" alt="Código QR de configuración" />
+            </div>
+            <div class="config-meta">
+              <div>IP Local: <strong id="cfg-ip"></strong></div>
+              <div>Puerto: <strong id="cfg-port"></strong></div>
+              <div>Token API: <code id="cfg-token"></code></div>
+              <div>Código de caja (programa de Windows): <code id="cfg-pos-code"></code></div>
+            </div>
+            <div class="buttons">
+              <button id="btn-rotate-token" class="button is-danger is-outlined" type="button">Rotar Token</button>
+              <button id="btn-test-sound" class="button" type="button">Probar Sonido ($50.000)</button>
+            </div>
+            <p id="token-feedback" class="feedback" role="status"></p>
           </div>
 
-          <hr style="margin:20px 0;border:none;border-top:1px solid #e2e8f0;" />
-          <h2>Actualizaciones Desatendidas</h2>
-          <p class="muted">Versión instalada: <strong id="cfg-version">1.0.0</strong> · Actual: <code id="cfg-repo"></code></p>
-          <div class="field" style="margin-top:10px;">
-            <label for="cfg-repo-input">Repositorio GitHub (usuario/repositorio)</label>
-            <input id="cfg-repo-input" type="text" placeholder="Ej: scanby/nequipay-pos" style="width:100%;padding:8px 10px;border:1px solid #cbd5e1;border-radius:6px;" />
+          <div class="box">
+            <h2 class="title is-6">Acceso y ventas en caja</h2>
+            <div class="field">
+              <label class="checkbox"><input id="cfg-cashier-totals" type="checkbox" disabled /> Permitir a cajeros ver ventas y métricas del día</label>
+            </div>
+            <div class="field">
+              <label class="checkbox"><input id="cfg-kiosk-autologin" type="checkbox" disabled /> Permitir autologin de cajas con Código de caja (solo rol Cajero)</label>
+            </div>
+            <p class="muted">Se guarda al marcar o desmarcar. Desactivar el autologin o rotar el token cierra de inmediato las sesiones kiosco abiertas.</p>
+            <p id="display-feedback" class="feedback" role="status"></p>
           </div>
-          <label style="display:flex;align-items:center;gap:8px;font-size:13px;margin:8px 0;">
-            <input id="cfg-auto-update" type="checkbox" checked />
-            <span>Actualización automática en segundo plano</span>
-          </label>
-          <div id="update-status-box" class="muted" style="margin:10px 0;"></div>
-          <div class="btn-row">
-            <button id="btn-save-repo" class="btn btn-outline" type="button">Guardar Repositorio</button>
-            <button id="btn-check-updates" class="btn btn-outline" type="button">Comprobar Actualizaciones</button>
-            <button id="btn-install-update" class="btn btn-primary hidden" type="button">Actualizar Ahora (Desatendida)</button>
+
+          <div class="box">
+            <h2 class="title is-6">Voz</h2>
+            <p class="muted mb-3">Selecciona el acento y tipo de voz para anunciar los pagos recibidos.</p>
+            <div class="field">
+              <label class="label" for="cfg-tts-voice">Voz del servidor</label>
+              <div class="select is-fullwidth">
+                <select id="cfg-tts-voice">
+                  <option value="local-offline">Voz local sin conexión</option>
+                  <option value="es-CO-SalomeNeural">Salomé — Español (Colombia · Femenina)</option>
+                  <option value="gtts-es-co">Voz Colombia Estándar — Español (Colombia · Femenina)</option>
+                  <option value="es-CO-GonzaloNeural">Gonzalo — Español (Colombia · Masculina)</option>
+                  <option value="es-MX-DaliaNeural">Dalia — Español (México · Femenina)</option>
+                  <option value="es-ES-ElviraNeural">Elvira — Español (España · Femenina)</option>
+                  <option value="es-AR-ElenaNeural">Elena — Español (Argentina · Femenina)</option>
+                  <option value="es-VE-PaolaNeural">Paola — Español (Venezuela · Femenina)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label class="checkbox"><input id="cfg-tts-enabled" type="checkbox" checked /> Activar anuncio de voz automático</label>
+            </div>
+            <p id="voice-status-msg" class="feedback" role="status"></p>
+            <button id="btn-save-voice" class="button is-primary" type="button">Guardar Voz</button>
+          </div>
+
+          <div class="box">
+            <h2 class="title is-6">Actualizaciones</h2>
+            <p class="muted mb-3">Versión instalada: <strong id="cfg-version">1.0.0</strong> · Repositorio actual: <code id="cfg-repo"></code></p>
+            <div class="field">
+              <label class="label" for="cfg-repo-input">Repositorio GitHub (usuario/repositorio)</label>
+              <div class="control"><input id="cfg-repo-input" class="input" type="text" placeholder="Ej: scanby/nequipay-pos" /></div>
+            </div>
+            <div class="field">
+              <label class="checkbox"><input id="cfg-auto-update" type="checkbox" checked /> Actualización automática en segundo plano</label>
+            </div>
+            <p id="update-status-box" class="feedback" role="status"></p>
+            <div class="buttons">
+              <button id="btn-save-repo" class="button" type="button">Guardar Repositorio</button>
+              <button id="btn-check-updates" class="button" type="button">Comprobar Actualizaciones</button>
+              <button id="btn-install-update" class="button is-primary hidden" type="button">Actualizar Ahora</button>
+            </div>
           </div>
         </div>
 
-        <div class="panel">
-          <h2>Estado App Android (Enlace y Escucha)</h2>
-          <div id="android-devices-summary" class="muted" style="margin:6px 0 8px 0;">Consultando estado...</div>
-          <ul id="android-devices-list" class="simple-list"></ul>
-          <div class="btn-row" style="margin-bottom:18px;">
-            <button id="btn-refresh-devices" class="btn btn-outline" type="button">Actualizar Estado Dispositivos</button>
+        <div class="column">
+          <div class="box">
+            <h2 class="title is-6">Dispositivos Android</h2>
+            <div id="android-devices-summary" class="muted">Consultando estado...</div>
+            <ul id="android-devices-list" class="simple-list"></ul>
+            <button id="btn-refresh-devices" class="button" type="button">Actualizar Estado Dispositivos</button>
           </div>
 
-          <h2>Gestión de Usuarios (Cajeros y Admins)</h2>
-          <form id="form-new-cashier" class="inline-form">
-            <input id="cashier-user" type="text" placeholder="Usuario" required />
-            <input id="cashier-name" type="text" placeholder="Nombre completo" required />
-            <input id="cashier-pass" type="password" placeholder="Contraseña (mín. 6)" required />
-            <select id="cashier-role" style="padding:8px;border:1px solid #cbd5e1;border-radius:6px;background:#fff;">
-              <option value="CAJERO">Cajero</option>
-              <option value="ADMIN">Admin</option>
-            </select>
-            <button class="btn btn-primary" type="submit">Crear Usuario</button>
-          </form>
-          <div id="cashier-feedback" class="muted" style="margin:6px 0;"></div>
-          <ul id="users-list" class="simple-list"></ul>
+          <div class="box">
+            <h2 class="title is-6">Usuarios (Cajeros y Admins)</h2>
+            <form id="form-new-cashier">
+              <div class="field">
+                <label class="label" for="cashier-user">Usuario</label>
+                <input id="cashier-user" class="input" type="text" required />
+              </div>
+              <div class="field">
+                <label class="label" for="cashier-name">Nombre completo</label>
+                <input id="cashier-name" class="input" type="text" required />
+              </div>
+              <div class="field">
+                <label class="label" for="cashier-pass">Contraseña (mín. 6)</label>
+                <input id="cashier-pass" class="input" type="password" required autocomplete="new-password" />
+              </div>
+              <div class="field">
+                <label class="label" for="cashier-role">Rol</label>
+                <div class="select">
+                  <select id="cashier-role">
+                    <option value="CAJERO">Cajero</option>
+                    <option value="ADMIN">Admin</option>
+                  </select>
+                </div>
+              </div>
+              <button class="button is-primary" type="submit">Crear Usuario</button>
+            </form>
+            <p id="cashier-feedback" class="feedback" role="status"></p>
+            <ul id="users-list" class="simple-list"></ul>
+          </div>
 
-          <h2 style="margin-top:24px;">Cuentas Nequi Vinculadas</h2>
-          <form id="form-new-account" class="inline-form">
-            <input id="acc-alias" type="text" placeholder="Alias (Ej: Caja 1)" required />
-            <input id="acc-phone" type="text" placeholder="Celular Nequi" required />
-            <input id="acc-device" type="text" placeholder="Teléfono" required />
-            <button class="btn btn-primary" type="submit">Agregar Cuenta</button>
-          </form>
-          <div id="account-feedback" class="muted" style="margin:6px 0;"></div>
-          <ul id="accounts-list" class="simple-list"></ul>
+          <div class="box">
+            <h2 class="title is-6">Cuentas Nequi vinculadas</h2>
+            <form id="form-new-account">
+              <div class="field">
+                <label class="label" for="acc-alias">Alias (Ej: Caja 1)</label>
+                <input id="acc-alias" class="input" type="text" required />
+              </div>
+              <div class="field">
+                <label class="label" for="acc-phone">Celular Nequi</label>
+                <input id="acc-phone" class="input" type="text" required />
+              </div>
+              <div class="field">
+                <label class="label" for="acc-device">Teléfono</label>
+                <input id="acc-device" class="input" type="text" required />
+              </div>
+              <button class="button is-primary" type="submit">Agregar Cuenta</button>
+            </form>
+            <p id="account-feedback" class="feedback" role="status"></p>
+            <ul id="accounts-list" class="simple-list"></ul>
+          </div>
         </div>
       </div>
     </section>
   </main>
 
   <audio id="pos-audio-player" preload="auto"></audio>
+  <script src="vendor/socket.io.min.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

@@ -2,5 +2,19 @@
 <resources>
     <string name="app_name">NequiPay POS Agente</string>
     <string name="notification_channel_name">Servicio Activo NequiPay POS</string>
-    <string name="notification_channel_desc">Mantiene la captura continua de pagos Nequi en segundo plano.</string>
+    <string name="notification_channel_desc">Mantiene la captura continua de pagos Nequi / DaviPlata en segundo plano.</string>
+    <string name="hero">Estado del agente</string>
+    <string name="rejected">Avisos rechazados</string>
+    <string name="protection">Protección anti-suspensión 24/7</string>
+    <string name="server">Vinculación y servidor</string>
+    <string name="maintenance">Canales, mantenimiento y diagnóstico</string>
+    <string name="scan">Escanear QR del Servidor</string>
+    <string name="save_test">Guardar y probar</string>
+    <string name="save_only">Solo guardar</string>
+    <string name="advanced">Avanzado</string>
+    <string name="logs">Ver eventos de diagnóstico</string>
+    <string name="phone_voice">Anunciar pagos por voz en este celular</string>
+    <string name="phone_voice_help">Habla aunque no haya internet o servidor. Opcional si ya suena el computador.</string>
+    <string name="phone_voice_test">Probar voz del celular</string>
+    <string name="daviplata_settings">Batería e info de DaviPlata</string>
 </resources>

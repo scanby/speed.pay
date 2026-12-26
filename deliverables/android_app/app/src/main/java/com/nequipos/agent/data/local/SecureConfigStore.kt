@@ -15,12 +15,13 @@ class SecureConfigStore(context: Context) {
     private val prefs: SharedPreferences
 
     init {
-        val masterKey = MasterKey.Builder(context)
+        val appContext = context.applicationContext
+        val masterKey = MasterKey.Builder(appContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
 
         prefs = EncryptedSharedPreferences.create(
-            context,
+            appContext,
             "nequipos_secure_prefs",
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -89,7 +90,7 @@ class SecureConfigStore(context: Context) {
 
     fun getDiagnosticEvents(): String {
         val raw = prefs.getString(KEY_DIAGNOSTIC_LOG, "").orEmpty()
-        return raw.ifBlank { "Aún no se han recibido eventos de Nequi." }
+        return raw.ifBlank { "Aún no se han recibido eventos de Nequi / DaviPlata." }
     }
 
     fun hasPinConfigured(): Boolean = !prefs.getString(KEY_PIN_HASH, null).isNullOrEmpty()
@@ -115,12 +116,62 @@ class SecureConfigStore(context: Context) {
         prefs.edit().putBoolean(KEY_SMS_CAPTURE_ENABLED, enabled).apply()
     }
 
+    fun isPhoneVoiceEnabled(): Boolean = prefs.getBoolean(KEY_PHONE_VOICE_ENABLED, false)
+
+    fun setPhoneVoiceEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PHONE_VOICE_ENABLED, enabled).apply()
+    }
+
+    fun isKeepAwakeWhileChargingEnabled(): Boolean = prefs.getBoolean(KEY_KEEP_AWAKE_CHARGING, true)
+
+    fun setKeepAwakeWhileChargingEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_KEEP_AWAKE_CHARGING, enabled).apply()
+    }
+
+    fun getCaptureLedger(): String = prefs.getString(KEY_CAPTURE_LEDGER, "").orEmpty()
+
+    fun setCaptureLedger(value: String) {
+        prefs.edit().putString(KEY_CAPTURE_LEDGER, value).apply()
+    }
+
+    fun getLastNequiNotifEpochMs(): Long = prefs.getLong(KEY_LAST_NEQUI_NOTIF, 0L)
+
+    fun setLastNequiNotifEpochMs(epochMs: Long) {
+        prefs.edit().putLong(KEY_LAST_NEQUI_NOTIF, epochMs).apply()
+    }
+
+    fun isNequiPushSuspectedAsleep(): Boolean = prefs.getBoolean(KEY_NEQUI_PUSH_ASLEEP, false)
+
+    fun setNequiPushSuspectedAsleep(suspected: Boolean) {
+        prefs.edit().putBoolean(KEY_NEQUI_PUSH_ASLEEP, suspected).apply()
+    }
+
+    fun getLastNequiAlertAt(key: String): Long = prefs.getLong(KEY_NEQUI_ALERT_AT_PREFIX + key, 0L)
+
+    fun setLastNequiAlertAt(key: String, epochMs: Long) {
+        prefs.edit().putLong(KEY_NEQUI_ALERT_AT_PREFIX + key, epochMs).apply()
+    }
+
     private fun sha256(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
     companion object {
+        @Volatile
+        private var instance: SecureConfigStore? = null
+
+        /** Instancia compartida: abrir EncryptedSharedPreferences cuesta decenas de milisegundos. */
+        fun getInstance(context: Context): SecureConfigStore =
+            instance ?: synchronized(this) {
+                instance ?: SecureConfigStore(context.applicationContext).also { instance = it }
+            }
+
+        private const val KEY_KEEP_AWAKE_CHARGING = "keep_awake_while_charging"
+        private const val KEY_CAPTURE_LEDGER = "capture_ledger"
+        private const val KEY_LAST_NEQUI_NOTIF = "last_nequi_notification_ms"
+        private const val KEY_NEQUI_PUSH_ASLEEP = "nequi_push_suspected_asleep"
+        private const val KEY_NEQUI_ALERT_AT_PREFIX = "nequi_alert_at_"
         private const val KEY_SERVER_IP = "server_ip"
         private const val KEY_SERVER_PORT = "server_port"
         private const val KEY_API_TOKEN = "api_token"
@@ -132,6 +183,7 @@ class SecureConfigStore(context: Context) {
         private const val KEY_DEVICE_ID = "android_device_uuid"
         private const val KEY_AUTO_CLEAR_NEQUI = "auto_clear_nequi_notifications"
         private const val KEY_SMS_CAPTURE_ENABLED = "sms_capture_enabled"
+        private const val KEY_PHONE_VOICE_ENABLED = "phone_voice_enabled"
 
         fun normalizeRepo(raw: String): String {
             return raw.trim()

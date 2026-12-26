@@ -31,33 +31,41 @@ function detectLanguage(filePath: string): string {
   return "text";
 }
 
+// Única lista de lo que se puede publicar. La carpeta también contiene, en una instalación
+// en uso, la base de pagos, claves, registros y firmas: lo que no esté aquí no se lee.
+const PUBLIC_SOURCES: RegExp[] = [
+  /^server\/(app|tests)\/([\w-]+\/)*[\w-]+\.py$/,
+  /^server\/(requirements\.txt|pytest\.ini|\.env\.example)$/,
+  /^client_win7\/(tests\/)?[\w-]+\.py$/,
+  /^client_win7\/requirements_win7\.txt$/,
+  /^client_win7\/web_pos\/([\w-]+\/)*[\w-]+(\.[\w-]+)*\.(js|html|css)$/,
+  /^android_app\/app\/src\/(main|test)\/([\w-]+\/)*[\w-]+\.(kt|xml)$/,
+  /^android_app\/(app\/)?[\w-]+\.gradle\.kts$/,
+  /^android_app\/(gradle\.properties|app\/proguard-rules\.pro|gradle\/wrapper\/gradle-wrapper\.properties)$/,
+  /^docs\/[\w-]+\.md$/,
+];
+
 function collectDeliverables(dir: string, baseDir: string = dir): DeliverableFile[] {
   if (!fs.existsSync(dir)) return [];
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
   const files: DeliverableFile[] = [];
 
-  for (const entry of entries) {
-    if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) {
-      continue;
-    }
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const fullPath = path.join(dir, entry.name);
     if (entry.isDirectory()) {
       files.push(...collectDeliverables(fullPath, baseDir));
-    } else if (entry.isFile()) {
-      const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
-      const topFolder = relPath.split("/")[0] as DeliverableFile["module"];
-      const content = fs.readFileSync(fullPath, "utf-8");
-      files.push({
-        path: relPath,
-        name: entry.name,
-        module: ["server", "client_win7", "android_app", "docs"].includes(topFolder)
-          ? topFolder
-          : "docs",
-        language: detectLanguage(relPath),
-        lines: content.split("\n").length,
-        content,
-      });
+      continue;
     }
+    const relPath = path.relative(baseDir, fullPath).replace(/\\/g, "/");
+    if (!entry.isFile() || !PUBLIC_SOURCES.some((allowed) => allowed.test(relPath))) continue;
+    const content = fs.readFileSync(fullPath, "utf-8");
+    files.push({
+      path: relPath,
+      name: entry.name,
+      module: relPath.split("/")[0] as DeliverableFile["module"],
+      language: detectLanguage(relPath),
+      lines: content.split("\n").length,
+      content,
+    });
   }
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
@@ -143,7 +151,7 @@ async function startServer() {
     }
 
     const repo = String(githubRepo).trim().replace(/^\/|\/$/g, "");
-    if (!repo || !repo.includes("/")) {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {
       return res.status(400).json({
         status: "error",
         message: "Ingresa un repositorio válido con formato usuario/repositorio.",
